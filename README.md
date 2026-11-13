@@ -15,6 +15,8 @@ For more details about the mathematical formulations implemented in the library,
 pip install nashopt
 ~~~
 
+Since version 1.4.0, `nashopt` includes the compiled C solver gPAQ for linear-quadratic games. It is built automatically during installation; when building from source, a C compiler is required. If the compiled extension is not available (e.g., when running `nashopt` directly from its source tree), the bundled C sources are compiled on first use with the system C compiler and cached. Automatic compilation is not supported on Windows.
+
 
 ## Overview
 
@@ -261,14 +263,15 @@ where `trf` calls a trust-region reflective algorithm. Other supported solvers a
 and `hybr` (modified Powell hybrid method, only applicable when the KKT residual has as many equations as unknowns as in unconstrained NE problems).
 
 In alternative, for variational GNE you can use Korpelevich's Extragradient Method (Korpelevich 1976),
-the adaptive Golden Ratio Algorithm (Malitsky 2019), or the Operator Extrapolation method (Kotsalis, Lan and Li 2023):
+the adaptive Golden Ratio Algorithm (Malitsky 2019), the Operator Extrapolation method (Kotsalis, Lan and Li 2023),
+or the gPAN globally convergent Newton method for strongly monotone games <a href="#ref8">[8]</a>, <a href="#ref9">[9]</a>:
 
 ```python
 sol = gnep.solve(x0, solver = "extragrad", solver_opts=solver_opts)
 sol = gnep.solve(x0, solver = "golden_ratio", solver_opts=solver_opts)
 sol = gnep.solve(x0, solver = "op_extrapolation", solver_opts=solver_opts)
+sol = gnep.solve(x0, solver = "gpan", solver_opts=solver_opts)
 ```
-
 
 ## Game Design
 
@@ -415,17 +418,18 @@ $$
 
 or the sum of both, where in this case the optimal parameters $p$ are determined by MIQP (only Gurobi supported).
 
-For the special case of strongly-monotone variational GNEs and fixed parameter $p$, by treating the vector of slack variables for the shared and local inequality constraints appearing in the game as a further player, the problem can be also solved by the following methods:
+For the special case of monotone or strongly-monotone variational GNEs and fixed parameter $p$, the problem can be also solved by the following methods:
 
+- `solver='gpaq'`: gPAQ parametric active-set method, supports merely monotone games <a href="#ref8">[8]</a>
+- `solver='dr_daqp'`: DR-DAQP hybrid operator-splitting / active-set solver <a href="#ref5">[5]</a>
 - `solver='prox-admm'`: Proximal ADMM <a href="#ref2">[1]</a>
 - `solver='lemke'`: Lemke's method <a href="#ref3">[3]</a>
 - `solver='lemke_dual'`: Lemke's method applied to a dual reformulation of the KKT conditions
 - `solver='log_ipm'`: log-domain interior point method <a href="#ref4">[4]</a>
-- `solver='dr_daqp'`: DR-DAQP hybrid operator-splitting / active-set solver <a href="#ref5">[5]</a>
 - `solver='op_extrap'`: Kotsalis-Lan-Li operator extrapolation method, only for strongly-monotone games <a href="#ref7">[7]</a>
 - `solver='extragradient'`: Korpelevich's Extragradient method (Korpelevich, 1976)
 
-`dr_daqp` is usually the fastest solver.
+`gpaq` and `dr_daqp` are usually the fastest of these solvers.
 
 ## Game-Theoretic Control
 We consider non-cooperative multi-agent control problems where each agent only controls a subset of the input vector $u$ of a discrete-time linear dynamical system 
@@ -569,20 +573,28 @@ Discrete-Time Dynamic Games via Iterative and Data-Driven Algorithms," IEEE Tran
 
 > <a id="ref7"></a>[7] G. Kotsalis, G. Lan, T. Li, "Simple and Optimal Methods for Stochastic Variational Inequalities, I: Operator Extrapolation," SIAM Journal on Optimization, vol. 32, no. 3, pp. 2041-2073, 2022.
 
+> <a id="ref8"></a>[8] A. Bemporad, T. Tatarenko, "A Parametric Active-Set Algorithm for Solving Monotone Generalized Nash Equilibrium Problems," 2026.
+
+> <a id="ref9"></a>[9] K. Taji, M. Fukushima, T. Ibaraki, "A globally convergent Newton method for solving strongly monotone variational inequalities," Mathematical Programming, vol. 58, pp. 369-383, 1993.
+
 ## Citation
 
 ```
 @article{NashOpt,
     author={A. Bemporad},
     title={{NashOpt}: A {Python} Library for Computing Generalized {Nash} Equilibria and Game Design},
-    journal = {arXiv preprint 2512.23636},
+    journal = {Optimization Methods \& Software},
+    volume = 41,
+    number = 3,
+    pages = {732--753},
     note = {\url{https://github.com/bemporad/nashopt}},
-    year=2025
+    year=2026
 }
 ```
 
 ---
 ## Related packages
+<a href="https://github.com/bemporad/mpfit">**mpfit**</a> A Python library for Learning Approximate Solutions to Multiparametric Programming and Generalized Nash Equilibrium Problems.
 
 <a href="https://github.com/bemporad/nash-mpqp">**nash-mpqp**</a> a solver for solving linear-quadratic multi-parametric generalized Nash equilibrium (GNE) problems in *explicit* form.
 
@@ -593,7 +605,7 @@ Discrete-Time Dynamic Games via Iterative and Data-Driven Algorithms," IEEE Tran
 
 Apache 2.0
 
-(C) 2025 A. Bemporad
+(C) 2025-2026 A. Bemporad
 
 ## Acknowledgement
 This work was funded by the European Union (ERC Advanced Research Grant COMPACT, No. 101141351). Views and opinions expressed are however those of the authors only and do not necessarily reflect those of the European Union or the European Research Council. Neither the European Union nor the granting authority can be held responsible for them.

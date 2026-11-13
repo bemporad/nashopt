@@ -19,6 +19,7 @@ from .lemke_dual import solve as solve_lemke_dual
 from .qp_gnep import qp_gnep
 from .extragrad_lq import extragradient_gnep
 from .operator_extrapolation import operator_extrapolation_gnep
+from .gpaq import gpaq
 from .._common.report import check_equilibrium_common
 from .._common.optional_deps import add_box_constraints
 
@@ -124,7 +125,9 @@ class GNEP_LQ():
             - "lemke_dual" Lemke's method applied on the dual reformulation of the KKT conditions of the game, only for variational non-parametric GNEPs. 
             - "log_ipm" logarithmic barrier interior point method, only for variational non-parametric GNEPs
             - "dr_daqp" Douglas-Rachford operator splitting with an active-set acceleration strategy (Arnstrom, Benenati, Belgioioso, 2026). See https://darnstrom.github.io/daqp/start/advanced/avi.
-            Only for strongly-monotone variational non-parametric GNEPs. 
+            Only for strongly-monotone variational non-parametric GNEPs.
+            - "gpaq" parametric active-set method gPAQ (Bemporad, Tatarenko, 2026), only for monotone
+               variational non-parametric GNEPs (see nashopt.lq.gpaq).
 
         (C) 2025-2026 Alberto Bemporad
         """
@@ -279,7 +282,7 @@ class GNEP_LQ():
             npar = 0
 
         mip_solvers = ["highs", "gurobi"]
-        vgne_solvers = ["qp_gnep", "extragradient", "op_extrap", "prox_admm", "lemke", "lemke_dual", "log_ipm", 'dr_daqp']
+        vgne_solvers = ["qp_gnep", "extragradient", "op_extrap", "prox_admm", "lemke", "lemke_dual", "log_ipm", 'dr_daqp', 'gpaq']
         solvers = mip_solvers + vgne_solvers
 
         solver = solver.lower()
@@ -935,7 +938,7 @@ class GNEP_LQ():
         
         MILP is used when no quadratic objective function is specified, otherwise MIQP is used (only Gurobi supported). 
         
-        Alternatively, if the solver specified is "prox_admm", "lemke", "lemke_dual", "log_ipm", or "dr_daqp", the corresponding algorithm is used to solve the variational GNEP without parameters (or with a fixed parameter) and without PWA or quadratic objective function. 
+        Alternatively, if the solver specified is "prox_admm", "lemke", "lemke_dual", "log_ipm", "dr_daqp", or "gpaq", the corresponding algorithm is used to solve the variational GNEP without parameters (or with a fixed parameter) and without PWA or quadratic objective function. 
 
         Parameters
         ----------
@@ -1014,7 +1017,17 @@ class GNEP_LQ():
                 tol : tolerance for convergence of Lemke's algorithm applied to the dual LCP.
             
             For 'dr_daqp' solver, see https://darnstrom.github.io/daqp/parameters/.
-            
+
+            For 'gpaq' solver, the following options are supported (see gpaq.py for details):
+                tol : tolerance of the active-set tracker and of the proximal-point stopping test
+                max_intervals : maximum number of active-set changes per homotopy solve
+                rho : proximal-point regularization (None = automatic, 0 = strongly monotone game)
+                max_prox_iters : maximum number of proximal-point iterations
+                check_monotonicity : check strong monotonicity to select rho automatically
+                d_min, d_max, v_min, v_max : homotopy ramp ranges
+                refact_interval : number of pivots between full refactorizations
+                x0, W0 : warm-start point and active set
+
         Returns
         -------
         sol : SimpleNamespace (or list of SimpleNamespace, if multiple solutions are searched for)
@@ -1337,7 +1350,16 @@ class GNEP_LQ():
                     elapsed_time=t_daqp,
                     num_iters=num_iters,
                     info=info)
-            
+
+            elif self.solver == 'gpaq':
+                t_gpaq = time.perf_counter()
+                opts = dict(solver_options)
+                opts.setdefault("verbose", verbose >= 1)
+                sol = gpaq(self.dim, self.mip.Q, self.mip.c, A=self.A, b=self.mip.b, Aeq=self.mip.Aeq, beq=self.mip.beq, lb=self.lb, ub=self.ub, **opts)
+                t_gpaq = time.perf_counter() - t_gpaq
+                sol.elapsed_time = t_gpaq
+                sol.mu = sol.nu
+
             sol.f = [0.5 * sol.x.T @ self.mip.Q[i] @ sol.x + self.mip.c[i].T @ sol.x for i in range(N)]
             sol.p = self.single_p            
             sol.eps = None

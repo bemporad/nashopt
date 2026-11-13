@@ -9,5 +9,7 @@ from .nonlinear.gnep_parametric import ParametricGNEP
 from .lq.gnep_lq import GNEP_LQ
 from .control.gnep_lqr import NashLQR
 from .control.gnep_linmpc import NashLinearMPC
+from .lq.gpaq import gpaq
+from .nonlinear.gpan import gpan
 
-__all__ = ["GNEP", "ParametricGNEP", "GNEP_LQ", "NashLQR", "NashLinearMPC"]
+__all__ = ["GNEP", "ParametricGNEP", "GNEP_LQ", "NashLQR", "NashLinearMPC", "gpaq", "gpan"]

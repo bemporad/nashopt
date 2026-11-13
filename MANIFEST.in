@@ -1,0 +1,2 @@
+include src/nashopt/lq/_gpaq/*.c
+include src/nashopt/lq/_gpaq/*.h
