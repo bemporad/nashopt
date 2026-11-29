@@ -47,6 +47,7 @@ iterations, the finite-termination idea of "DR-DAQP" in (Arnstrom, Benenati, Bel
 import numpy as np
 from types import SimpleNamespace
 import daqp
+from .extragrad_lq import recover_multipliers
 
 _MU_TOL = 1e-8               # below this, G is not trusted as strongly monotone
 _ACTIVE_SET_PATIENCE = 3     # consecutive outer iterations the DAQP active-set
@@ -221,12 +222,18 @@ def operator_extrapolation_gnep(
     verbose : bool or int
         False/0 = silent, True/1 = final report, 2 = per-iteration report.
     get_lambda : bool
-        If True, return the dual variables associated with the solution found by solving an LP.
+        If True, return the multipliers of the shared constraints (lam, nu) and of the
+        bounds (lam_lb, lam_ub) at the returned x, recovered by solving a small
+        regularized QP (see extragrad_lq.recover_multipliers).
 
     Returns
     -------
     SimpleNamespace with fields:
         x              : ndarray -- approximate variational GNE
+        lam, nu        : ndarray -- multipliers of A x <= b and Aeq x = beq (None
+                         unless get_lambda=True)
+        lam_lb, lam_ub : ndarray -- multipliers of lb <= x and x <= ub, length nvar
+                         (empty if the bound is not given; None unless get_lambda=True)
         elapsed_time   : float   -- wall-clock seconds (excluding setup)
         status_str     : str     -- 'converged', 'max_iterations_reached', or
                          'active_set_identified' (exact finish accepted; only possible when
@@ -473,38 +480,15 @@ def operator_extrapolation_gnep(
     step_gamma = gamma  # save the step size before `gamma` is reused below
 
     if get_lambda:
-        # min_{lambda,nu} (b-Ax)'lambda + .5*rho*||F(x)+A'lambda+E'\nu||^2 + .5*gamma*(||lambda||^2 + ||nu||^2)
-        # s.t. lambda >=0
-        rho=1.e5 # high penalty on violation of stationarity condition
-        gamma = 1.e-5 # small regularization to ensure positive definiteness
-        Q_qp = gamma*np.eye(m + q_eq, dtype=np.float64)
-        if m>0:
-            Q_qp[:m, :m] = rho*A@A.T
-        if q_eq>0:
-            Q_qp[m:, m:] = rho*Aeq@Aeq.T
-        if m>0 and q_eq>0:
-            Q_qp[:m, m:] = rho*A@Aeq.T
-            Q_qp[m:, :m] = rho*Aeq@A.T
-        c_qp = np.zeros(m + q_eq, dtype=np.float64)
-        if m>0:
-            c_qp[:m] = np.maximum(b - A @ x,0.) + rho*A@F_xt
-        if q_eq>0:
-            c_qp[m:] = rho*Aeq@F_xt
-        if m>0:
-            A_qp = np.zeros((m, m + q_eq), dtype=np.float64)
-            A_qp[:, :m] = np.eye(m)
-            bl_qp = np.zeros(m, dtype=np.float64)
-            bu_qp = np.full(m, np.inf, dtype=np.float64)
-
-        # Call DAQP to solve the LP
-        sense = np.zeros(m, dtype=np.int32)
-        #sense[:nvar] = 5  # equality constraints
-        lam_nu, _, flag, report = _daqp_solve(Q_qp, c_qp, A_qp, bu_qp, bl_qp, sense)
-        lam = lam_nu[:m] if m>0 else np.zeros(0)
-        nu = lam_nu[m:] if q_eq>0 else np.zeros(0)
+        # Recover multipliers of shared constraints and bounds at x (see recover_multipliers)
+        Fx = G_mat @ x + r_vec
+        lam, nu, lam_lb, lam_ub, _ = recover_multipliers(
+            x, Fx, A, b, Aeq, beq,
+            np.asarray(lb, dtype=np.float64) if lb is not None else None,
+            np.asarray(ub, dtype=np.float64) if ub is not None else None,
+            solve=_daqp_solve)
     else:
-        lam = None
-        nu = None
+        lam = nu = lam_lb = lam_ub = None
 
     if verbose:
         if status_str == "active_set_identified":
@@ -524,6 +508,8 @@ def operator_extrapolation_gnep(
         x=x,
         lam=lam,
         nu=nu,
+        lam_lb=lam_lb,
+        lam_ub=lam_ub,
         elapsed_time=elapsed,
         status_str=status_str,
         num_iters=k + 1,

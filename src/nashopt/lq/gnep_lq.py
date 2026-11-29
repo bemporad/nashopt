@@ -1529,10 +1529,10 @@ class GNEP_LQ():
 
         # dual variables
         lam = report["lam"]
+        eta = lam[ncon:ncon+neq] if neq>0 else np.array([]) # dual variables for equality constraints (extract before lam is overwritten)
         lam_ub = np.maximum(lam[ncon+neq:], 0.) if self.ub is not None else np.array([])
         lam_lb = np.maximum(-lam[ncon+neq:], 0.) if self.lb is not None else np.array([])
         lam = np.hstack((lam[:ncon], lam_lb, lam_ub)) # dual variables for inequality constraints, lower bounds, and upper bounds
-        eta = lam[ncon:ncon+neq] if neq>0 else np.array([]) # dual variables for equality constraints
 
         x_sol = x.copy()
         x_sol[i1:i2] = xi

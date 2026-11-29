@@ -37,6 +37,78 @@ from types import SimpleNamespace
 import daqp
 
 
+def recover_multipliers(x, Fx, A, b, Aeq, beq, lb, ub, solve=daqp.solve,
+                        rho=1.e5, gamma=1.e-5):
+    """
+    Recover KKT multipliers at a (near-)feasible point x of the VI with
+    F(x) = Fx, by solving the regularized least-squares QP
+
+        min_w  s(x)'w + .5*rho*||Fx + M'w||^2 + .5*gamma*||w||^2
+        s.t.   lam, lam_lb, lam_ub >= 0
+
+    where w = (lam, nu, lam_lb, lam_ub), M = [A; Aeq; -I_lb; I_ub] (only rows
+    of finite bounds), and s(x) = (max(b-Ax,0), 0, max(x-lb,0), max(ub-x,0))
+    penalizes complementarity violation.
+
+    Returns (lam, nu, lam_lb, lam_ub, flag): lam has length m, nu length q,
+    lam_lb/lam_ub length nvar when lb/ub are given (zero at infinite bounds),
+    empty otherwise. flag is the DAQP exit flag (1 = solved), or 1 when no
+    QP needs to be solved.
+    """
+    nvar = x.shape[0]
+    m    = A.shape[0]   if A   is not None else 0
+    q_eq = Aeq.shape[0] if Aeq is not None else 0
+    lb_fin = np.isfinite(lb) if lb is not None else np.zeros(nvar, dtype=bool)
+    ub_fin = np.isfinite(ub) if ub is not None else np.zeros(nvar, dtype=bool)
+    n_lb, n_ub = int(lb_fin.sum()), int(ub_fin.sum())
+
+    rows, slack = [], []
+    if m > 0:
+        rows.append(np.asarray(A, dtype=np.float64))
+        slack.append(np.maximum(b - A @ x, 0.))
+    if q_eq > 0:
+        rows.append(np.asarray(Aeq, dtype=np.float64))
+        slack.append(np.zeros(q_eq))
+    if n_lb > 0:
+        rows.append(-np.eye(nvar)[lb_fin])
+        slack.append(np.maximum(x[lb_fin] - lb[lb_fin], 0.))
+    if n_ub > 0:
+        rows.append(np.eye(nvar)[ub_fin])
+        slack.append(np.maximum(ub[ub_fin] - x[ub_fin], 0.))
+
+    nw = m + q_eq + n_lb + n_ub
+    flag = 1
+    if nw == 0:
+        w = np.zeros(0)
+    else:
+        M = np.vstack(rows)
+        Q_qp = rho * (M @ M.T) + gamma * np.eye(nw)
+        c_qp = np.concatenate(slack) + rho * (M @ Fx)
+        # nonnegativity on all multipliers except nu
+        nonneg = np.ones(nw, dtype=bool)
+        nonneg[m:m + q_eq] = False
+        n_nonneg = int(nonneg.sum())
+        if n_nonneg == 0:
+            w = np.linalg.solve(Q_qp, -c_qp)
+        else:
+            A_qp = np.ascontiguousarray(np.eye(nw)[nonneg])
+            bu_qp = np.full(n_nonneg, np.inf)
+            bl_qp = np.zeros(n_nonneg)
+            sense = np.zeros(n_nonneg, dtype=np.int32)
+            w, _, flag, _ = solve(Q_qp, c_qp, A_qp, bu_qp, bl_qp, sense)
+            w = np.maximum(w, 0.) * nonneg + w * (~nonneg)
+
+    lam = w[:m]
+    nu  = w[m:m + q_eq]
+    lam_lb = np.zeros(nvar) if lb is not None else np.zeros(0)
+    lam_ub = np.zeros(nvar) if ub is not None else np.zeros(0)
+    if n_lb > 0:
+        lam_lb[lb_fin] = w[m + q_eq:m + q_eq + n_lb]
+    if n_ub > 0:
+        lam_ub[ub_fin] = w[m + q_eq + n_lb:]
+    return lam, nu, lam_lb, lam_ub, flag
+
+
 def extragradient_gnep(
     dim, Q, c, A=None, b=None, lb=None, ub=None, Aeq=None, beq=None,
     tol=1e-8, maxiter=1000, alpha=None, x0=None, stopping="step", check_every=1,
@@ -94,13 +166,19 @@ def extragradient_gnep(
     verbose : bool
         Print per-iteration residuals.
     get_lambda : bool
-        If True, return the dual variables associated with the solution found by solving an LP.
+        If True, return the multipliers of the shared constraints (lam, nu) and of the
+        bounds (lam_lb, lam_ub) at the returned x, recovered by solving a small
+        regularized QP (see recover_multipliers).
 
 
     Returns
     -------
     SimpleNamespace with fields:
         x              : ndarray -- approximate variational GNE
+        lam, nu        : ndarray -- multipliers of A x <= b and Aeq x = beq (None
+                         unless get_lambda=True)
+        lam_lb, lam_ub : ndarray -- multipliers of lb <= x and x <= ub, length nvar
+                         (empty if the bound is not given; None unless get_lambda=True)
         elapsed_time   : float   -- wall-clock seconds (excluding setup)
         status_str     : str     -- 'converged' or 'max_iterations_reached'
         num_iters      : int     -- iterations performed
@@ -271,46 +349,22 @@ def extragradient_gnep(
     elapsed = time.perf_counter() - t_start
 
     if get_lambda:
-        # Solve QP to get dual variables associated with the solution, which is assume feasible
-        #
-        # min_{lambda,nu} (b-Ax)'lambda + .5*rho*||F(x)+A'lambda+E'\nu||^2 + .5*gamma*(||lambda||^2 + ||nu||^2)
-        # s.t. lambda >=0
+        # Recover multipliers of shared constraints and bounds at x (see recover_multipliers)
         Fx = G_mat @ x + r_vec
-        rho=1.e5 # high penalty on violation of stationarity condition
-        gamma = 1.e-5 # small regularization to ensure positive definiteness
-        Q_qp = gamma*np.eye(m + q_eq, dtype=np.float64)
-        if m>0:
-            Q_qp[:m, :m] = rho*A@A.T
-        if q_eq>0:
-            Q_qp[m:, m:] = rho*Aeq@Aeq.T
-        if m>0 and q_eq>0:
-            Q_qp[:m, m:] = rho*A@Aeq.T
-            Q_qp[m:, :m] = rho*Aeq@A.T
-        c_qp = np.zeros(m + q_eq, dtype=np.float64)
-        if m>0:
-            c_qp[:m] = np.maximum(b - A @ x,0.) + rho*A@Fx
-        if q_eq>0:
-            c_qp[m:] = rho*Aeq@Fx
-        if m>0:
-            A_qp = np.zeros((m, m + q_eq), dtype=np.float64)
-            A_qp[:, :m] = np.eye(m)
-            bl_qp = np.zeros(m, dtype=np.float64)
-            bu_qp = np.full(m, np.inf, dtype=np.float64)
-
-        # Call DAQP to solve the LP
-        sense = np.zeros(m, dtype=np.int32)
-        #sense[:nvar] = 5  # equality constraints
-        lam_nu, _, flag, report = _daqp_solve(Q_qp, c_qp, A_qp, bu_qp, bl_qp, sense)
-        lam = lam_nu[:m] if m>0 else np.zeros(0)
-        nu = lam_nu[m:] if q_eq>0 else np.zeros(0)
+        lam, nu, lam_lb, lam_ub, _ = recover_multipliers(
+            x, Fx, A, b, Aeq, beq,
+            np.asarray(lb, dtype=np.float64) if lb is not None else None,
+            np.asarray(ub, dtype=np.float64) if ub is not None else None,
+            solve=_daqp_solve)
     else:
-        lam = None
-        nu = None
+        lam = nu = lam_lb = lam_ub = None
 
     return SimpleNamespace(
         x=x,
         lam=lam,
         nu=nu,
+        lam_lb=lam_lb,
+        lam_ub=lam_ub,
         elapsed_time=elapsed,
         status_str=status_str,
         num_iters=k + 1,
