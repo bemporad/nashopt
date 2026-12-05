@@ -20,11 +20,12 @@ from .qp_gnep import qp_gnep
 from .extragrad_lq import extragradient_gnep
 from .operator_extrapolation import operator_extrapolation_gnep
 from .gpaq import gpaq
+from .milp_gnep import LQ_GNEP_MILP, check_formulation
 from .._common.report import check_equilibrium_common
 from .._common.optional_deps import add_box_constraints
 
 class GNEP_LQ():
-    def __init__(self, dim, Q, c, F=None, lb=None, ub=None, pmin=None, pmax=None, A=None, b=None, S=None, Aeq=None, beq=None, Seq=None, D_pwa=None, E_pwa=None, h_pwa=None, Q_J=None, c_J=None, M=1e4, variational=False, solver="highs"):
+    def __init__(self, dim, Q, c, F=None, lb=None, ub=None, pmin=None, pmax=None, A=None, b=None, S=None, Aeq=None, beq=None, Seq=None, D_pwa=None, E_pwa=None, h_pwa=None, Q_J=None, c_J=None, M=1e4, variational=False, solver="highs", formulation="bigM"):
         """Given a (multiparametric) generalized Nash equilibrium problem with N agents,
         convex quadratic objectives, and linear constraints, solve the following game-design problem
 
@@ -108,7 +109,8 @@ class GNEP_LQ():
             Linear term of the convex quadratic objective function for designing the game.
         M   : float
             Big-M constant for complementary slackness condition. This must be an upper bound
-            on the Lagrange multipliers lam(i,j) and on the slack variables y(j).
+            on the Lagrange multipliers lam(i,j) and on the slack variables y(j). If M = Inf (np.inf),
+            the input flag formulation is forced to "alpha", which does not require any big-M constant.
         variational : bool
             If True, search for a variational GNE.
         solver : str
@@ -128,6 +130,16 @@ class GNEP_LQ():
             Only for strongly-monotone variational non-parametric GNEPs.
             - "gpaq" parametric active-set method gPAQ (Bemporad, Tatarenko, 2026), only for monotone
                variational non-parametric GNEPs (see nashopt.lq.gpaq).
+        formulation : str
+            Mixed-integer formulation of the KKT conditions, only used by the "highs" and "gurobi" solvers:
+            - "bigM" (default) big-M formulation of the complementarity conditions, based on the constant M
+            - "alpha" big-M-free formulation of (Pardalos and Rosen, 1988), extended to GNEPs, in which all
+               KKT variables are scaled by a variable alpha in [0, 1] that is maximized, so that
+               complementarity is modeled with unit bounds instead of M, without any a-priori bound on
+               multipliers and slacks. A GNE exists if and only if alpha* > 0, in which case x = X*/alpha*.
+               This formulation is forced when M = Inf.
+               Only for pure GNEPs, i.e., without free parameters (a fixed parameter pmin = pmax is allowed)
+               and without game-design objective. See nashopt.lq.milp_gnep.LQ_GNEP_MILP for details.
 
         (C) 2025-2026 Alberto Bemporad
         """
@@ -243,7 +255,6 @@ class GNEP_LQ():
                     b = b + S @ single_p  # absorb fixed p into b
         else:
             ncon = 0
-            nlam = 0  # no lam, delta, y variables
 
         has_eq_constraints = (Aeq is not None)
 
@@ -269,7 +280,6 @@ class GNEP_LQ():
                     beq = beq + Seq @ single_p  # absorb fixed p into beq
         else:
             nconeq = 0
-            nmu = 0  # no Lagrange multipliers mu
 
         if variational:
             if not (has_ineq_constraints or has_eq_constraints):
@@ -319,7 +329,14 @@ class GNEP_LQ():
         else:
             inf = np.inf
         
+        formulation = check_formulation(formulation)
+        if np.isinf(M):
+            formulation = "alpha"  # no finite big-M constant: use the big-M-free formulation
+        if is_mip and formulation == "alpha" and (has_params or has_pwa_objective or has_quad_objective):
+            raise ValueError("The 'alpha' formulation" + (" (forced by M = Inf)" if np.isinf(M) else "") + " is only available for pure GNEPs, without free parameters and without game-design objective function")
+
         self.solver = solver
+        self.formulation = formulation
         self.is_mip = is_mip
 
         # Deal with variable bounds
@@ -333,535 +350,38 @@ class GNEP_LQ():
             raise ValueError(f"ub must have {nx} elements")
         if not np.all(ub >= lb):
             raise ValueError("Inconsistent variable bounds: some ub < lb")
-        if is_mip and (any(ub < inf) or any(lb > -inf)):
-            # Embed variable bounds into inequality constraints
-            AA = []
-            bb = []
-            SS = []
-            for i in range(nx):
-                ei = np.zeros(nx)
-                ei[i] = 1.0
-                if ub[i] < inf:
-                    AA.append(ei.reshape(1, -1))
-                    bb.append(ub[i])
-                    if has_params:
-                        SS.append(np.zeros((1, npar)))
-                if lb[i] > -inf:
-                    AA.append(-ei.reshape(1, -1))
-                    bb.append(-lb[i])
-                    if has_params:
-                        SS.append(np.zeros((1, npar)))
-            if has_ineq_constraints:
-                A = np.vstack((A, np.vstack(AA)))
-                b = np.hstack((b, np.hstack(bb)))
-                if has_params:
-                    S = np.vstack((S, np.vstack(SS)))
-            else:
-                A = np.vstack(AA)
-                b = np.hstack(bb)
-                has_ineq_constraints = True
-                if has_params:
-                    S = np.vstack(SS)
-            ncon = A.shape[0]
-            nbox = len(AA)  # the last nbox constraints are box constraints
+        if is_mip:
+            # Build the MILP/MIQP model. Finite variable bounds are embedded into (A, b, S)
+            # as the last nbox inequality constraints.
+            mip = LQ_GNEP_MILP(dim, Q, c, F, lb, ub, pmin, pmax, A, b, S, Aeq, beq, Seq,
+                               D_pwa=D_pwa, E_pwa=E_pwa, h_pwa=h_pwa, Q_J=Q_J, c_J=c_J, M=M,
+                               variational=variational, has_params=has_params, solver=solver,
+                               formulation=formulation)
+            A = mip.A
+            b = mip.b
+            S = mip.S
+            ncon = mip.ncon
+            nbox = mip.nbox
+            has_ineq_constraints = mip.has_ineq_constraints
+            G = mip.G
+            Geq = mip.Geq
+            dim_lam = mip.dim_lam
+            dim_mu = mip.dim_mu
         else:
             nbox = 0  # no box constraints added
-
-        cum_dim_x = np.cumsum([0]+dim[:-1])  # cumulative sum of dim
-
-        if has_ineq_constraints and is_mip:
-            # Determine where each agent's vars appear in the inequality constraints
-            # G[i,j] = 1 if constraint i depends on agent j's variables
-            G = np.zeros((ncon, N), dtype=bool)
-            for i in range(N):
-                G[:, i] = np.any(
-                    A[:, cum_dim_x[i]:cum_dim_x[i]+dim[i]] != 0, axis=1)
-            # number of constraints involving each agent, for each agent
-            dim_lam = np.sum(G, axis=0)
-            # cumulative sum of dim_lam
-            cum_dim_lam = np.cumsum([0]+list(dim_lam[:-1]))
-            nlam = np.sum(dim_lam)  # total number of lam and delta variables
-            if variational:
-                # Need to find mapping between constraint index and lam index, as constraints where an agent is not involved will have no lam variable associated, so that agent will not be considered in equalling dual vars across agents for variational GNEs. 
-                lam_map = np.zeros((ncon, N), dtype=int)
-                counter = np.zeros(N, dtype=int)
-                for j in range(ncon):
-                    for i in range(N):
-                        if G[j, i]:  # agent i involved in constraint j
-                            lam_map[j, i] = counter[i]
-                            counter[i] += 1
-
-        else:
-            nlam = 0
             G = None
-            dim_lam = None
-
-        if has_eq_constraints and is_mip:
-            # Determine where each agent's vars appear in the equality constraints
-            # G[i,j] = 1 if constraint i depends on agent j's variables
-            Geq = np.zeros((nconeq, N), dtype=bool)
-            for i in range(N):
-                Geq[:, i] = np.any(
-                    Aeq[:, cum_dim_x[i]:cum_dim_x[i]+dim[i]] != 0, axis=1)
-            # number of constraints involving each agent, for each agent
-            dim_mu = np.sum(Geq, axis=0)
-            # cumulative sum of dim_mu
-            cum_dim_mu = np.cumsum([0]+list(dim_mu[:-1]))
-            # total number of y and lam and delta variables
-            nmu = np.sum(dim_mu)
-
-            if variational:
-                # Need to find mapping between constraint index and mu index
-                mu_map = np.zeros((nconeq, N), dtype=int)
-                counter = np.zeros(N, dtype=int)
-                for j in range(nconeq):
-                    for i in range(N):
-                        if Geq[j, i]:  # agent i involved in constraint j
-                            mu_map[j, i] = counter[i]
-                            counter[i] += 1
-        else:
-            nmu = 0
-            dim_mu = None
             Geq = None
+            dim_lam = None
+            dim_mu = None
 
-        # Variable index ranges in the *single* Highs column space (j=agent index)
-        # [ x (0..nx-1) | p (nx..nx+npar-1) | y | lam | delta ]
-        def idx_x(j, i): return cum_dim_x[j] + i
-            
-        if solver == 'highs':
-            if has_params:
-                def idx_p(t): return nx + t
-            else:
-                idx_p = None
-
-            if has_ineq_constraints:
-                def idx_lam(j, k): return nx + npar + cum_dim_lam[j] + k
-                def idx_delta(k): return nx + npar + nlam + k
-            else:
-                idx_lam = None
-                idx_delta = None
-
-            if has_eq_constraints:
-                def idx_mu(j, k): return nx + npar + (nlam + ncon) * \
-                    has_ineq_constraints + cum_dim_mu[j] + k
-            else:
-                idx_mu = None
-
-            if has_pwa_objective:
-                def idx_eps(j): return nx + npar + (nlam + ncon) * \
-                    has_ineq_constraints + nmu*has_eq_constraints + j
-            else:
-                idx_eps = None
-                
-            self.idx_lam = idx_lam
-            self.idx_mu = idx_mu
-            self.idx_delta = idx_delta
-            self.idx_eps = idx_eps
-
-            mip = highspy.Highs()
-            self.kHighsInf = highspy.kHighsInf
-
-            # ------------------------------------------------------------------
-            # 1. Add variables with bounds
-            # ------------------------------------------------------------------
-            # All costs default to 0 => min 0 (feasibility problem).
-
-            # x: free (or set bounds as needed)
-            for i in range(nx):
-                mip.addVar(lb[i], ub[i])
-
-            if has_params:
-                # p: free (or set bounds as needed)
-                for t in range(npar):
-                    mip.addVar(pmin[t], pmax[t])
-        
-            if has_ineq_constraints:
-                # lam: lam >=0
-                for j in range(N):
-                    for k in range(dim_lam[j]):
-                        mip.addVar(0.0, inf)
-
-                # delta: binary => bounds [0,1] + integrality = integer
-                for k in range(ncon):
-                    mip.addVar(0.0, 1.0)
-
-                # Mark delta columns as integer
-                # (Binary is simply integer with bounds [0,1])
-                for k in range(ncon):
-                    col = idx_delta(k)
-                    mip.changeColIntegrality(col, highspy.HighsVarType.kInteger)
-
-            if has_eq_constraints:
-                # mu: free
-                for j in range(N):
-                    for k in range(dim_mu[j]):
-                        mip.addVar(-inf, inf)
-
-            if has_pwa_objective:
-                for k in range(nJ):
-                    # eps variable for PWA objective, unconstrained
-                    mip.addVar(-inf, inf)
-
-            # ------------------------------------------------------------------
-            # 2. Add constraints
-            # ------------------------------------------------------------------
-            # (a) Qi x + Fi p + Ai^T lam_i + Q(i,-i) x(-i) = - ci
-            for j in range(N):
-
-                if has_ineq_constraints:
-                    Gj = G[:, j]  # constraints involving agent j
-                    nGj = np.sum(Gj)
-                if has_eq_constraints:
-                    Geqj = Geq[:, j]  # equality constraints involving agent j
-                    nGeqj = np.sum(Geqj)
-
-                for i in range(dim[j]):
-                    indices = []
-                    values = []
-
-                    # Qx part: Q[j,:]@x = Q[j,i]@x(i) + Q[j,(-i)]@x(-i)
-                    row_Q = Q[j][idx_x(j, i), :]
-                    for k in range(nx):
-                        if row_Q[k] != 0.0:
-                            indices.append(k)
-                            values.append(row_Q[k])
-
-                    if has_params:
-                        # Fp part: sum_t F[j,t] * p_t
-                        row_F = F[j][idx_x(j, i), :]
-                        for t in range(npar):
-                            if row_F[t] != 0.0:
-                                indices.append(idx_p(t))
-                                values.append(row_F[t])
-
-                    if has_ineq_constraints:
-                        # A^T lam part: sum_k A[k,j] * lam_k
-                        # A is (nA, nx), so column j is A[:, j]
-                        col_Aj = A[Gj, idx_x(j, i)]
-                        for k in range(nGj):
-                            if col_Aj[k] != 0.0:
-                                indices.append(idx_lam(j, k))
-                                values.append(col_Aj[k])
-
-                    if has_eq_constraints:
-                        # Aeq^T mu part: sum_k Aeq[k,j] * mu_k
-                        # Aeq is (nAeq, nx), so column j is Aeq[:, j]
-                        col_Aeqj = Aeq[Geqj, idx_x(j, i)]
-                        for k in range(nGeqj):
-                            if col_Aeqj[k] != 0.0:
-                                indices.append(idx_mu(j, k))
-                                values.append(col_Aeqj[k])
-
-                    # Equality: lower = upper = -c_j
-                    rhs = -float(c[j][idx_x(j, i)])
-                    num_nz = len(indices)
-                    if num_nz == 0:
-                        # still add the row with empty pattern
-                        mip.addRow(rhs, rhs, 0, [], [])
-                    else:
-                        mip.addRow(rhs, rhs, num_nz,
-                                    np.array(indices, dtype=np.int64),
-                                    np.array(values, dtype=np.double))
-
-            if has_ineq_constraints:
-                # (b) 0 <= lam(i,j) <= M * delta(j)
-                for j in range(N):
-                    ind_lam = 0
-                    for k in range(ncon):
-                        if G[k, j]:  # agent j involved in constraint k or vGNE
-                            indices = np.array(
-                                [idx_lam(j, ind_lam), idx_delta(k)], dtype=np.int64)
-                            values = np.array([1.0, -M], dtype=np.double)
-                            lower = -inf
-                            upper = 0.
-                            mip.addRow(lower, upper, len(
-                                indices), indices, values)
-                            ind_lam += 1
-
-                # (c) b + S p - A x <= M (1-delta)
-                for i in range(ncon):
-                    indices = [idx_delta(i)]
-                    values = [M]
-                    upper = float(M - b[i])
-                    for k in range(nx):
-                        if A[i, k] != 0.0:
-                            indices.append(k)
-                            values.append(-A[i, k])
-                    if has_params:
-                        for t in range(npar):
-                            if S[i, t] != 0.0:
-                                indices.append(idx_p(t))
-                                values.append(S[i, t])
-                    indices = np.array(indices, dtype=np.int64)
-                    values = np.array(values, dtype=np.double)
-                    mip.addRow(-inf, upper, len(indices), indices, values)
-
-                # (d) A x <= b + S p
-                for i in range(ncon):
-                    indices = []
-                    values = []
-
-                    # Ai x part
-                    row_Ai = A[i, :]
-                    for k in range(nx):
-                        if row_Ai[k] != 0.0:
-                            indices.append(k)
-                            values.append(row_Ai[k])
-
-                    if has_params:
-                        # Si p part
-                        row_Si = S[i, :]
-                        for t in range(npar):
-                            if row_Si[t] != 0.0:
-                                indices.append(idx_p(t))
-                                values.append(-row_Si[t])
-
-                    rhs = float(b[i])
-                    num_nz = len(indices)
-                    mip.addRow(-inf, rhs, num_nz,
-                                np.array(indices, dtype=np.int64),
-                                np.array(values, dtype=np.double))
-
-            if has_eq_constraints:
-                # (d2) Aeq x - Seq p = beq
-                for i in range(nconeq):
-                    indices = []
-                    values = []
-
-                    # Aeqi x part
-                    row_Aeqi = Aeq[i, :]
-                    for k in range(nx):
-                        if row_Aeqi[k] != 0.0:
-                            indices.append(k)
-                            values.append(row_Aeqi[k])
-
-                    if has_params:
-                        # Seqi p part
-                        row_Seqi = Seq[i, :]
-                        for t in range(npar):
-                            if row_Seqi[t] != 0.0:
-                                indices.append(idx_p(t))
-                                values.append(-row_Seqi[t])
-
-                    rhs = float(beq[i])
-                    num_nz = len(indices)
-                    mip.addRow(rhs, rhs, num_nz,
-                                np.array(indices, dtype=np.int64),
-                                np.array(values, dtype=np.double))
-            if variational:
-                if has_ineq_constraints:
-                    # exclude box constraints, they have their own multipliers. Shared constraints are first, indexed 0, ..., ncon-nbox-1
-                    for j in range(ncon-nbox):
-                        # indices of agents involved in constraint j
-                        ii = np.argwhere(G[j, :])
-                        i1 = int(ii[0].item())  # first agent involved
-                        for k in range(1, len(ii)):  # loop not executed if only one agent involved
-                            i2 = int(ii[k].item())  # other agent involved
-                            indices = [idx_lam(i1, lam_map[j, i1]),
-                                    idx_lam(i2, lam_map[j, i2])]
-                            num_nz = 2
-                            values = [1.0, -1.0]
-                            mip.addRow(0.0, 0.0, num_nz, np.array(indices, dtype=np.int64),
-                                        np.array(values, dtype=np.double))
-
-                if has_eq_constraints:
-                    for j in range(nconeq):
-                        # indices of agents involved in constraint j
-                        ii = np.argwhere(Geq[j, :])
-                        i1 = int(ii[0].item())  # first agent involved
-                        for k in range(1, len(ii)):  # loop not executed if only one agent involved
-                            i2 = int(ii[k].item())  # other agent involved
-                            indices = [idx_mu(i1, mu_map[j, i1]),
-                                    idx_mu(i2, mu_map[j, i2])]
-                            num_nz = 2
-                            values = [1.0, -1.0]
-                            mip.addRow(0.0, 0.0, num_nz, np.array(indices, dtype=np.int64),
-                                        np.array(values, dtype=np.double))
-
-            if has_pwa_objective:
-                # (e) eps[k] >= D_pwa[k](i,:) x + E_pwa[k](i,:) p + h_pwa[k](i), i=1..nk
-                for k in range(nJ):
-                    for i in range(D_pwa[k].shape[0]):
-                        indices = []
-                        values = []
-
-                        # D x part
-                        row_Di = D_pwa[k][i, :]
-                        for t in range(nx):
-                            if row_Di[t] != 0.0:
-                                indices.append(t)
-                                values.append(row_Di[t])
-
-                        # E p part
-                        if has_params:
-                            row_Ei = E_pwa[k][i, :]
-                            for t in range(npar):
-                                if row_Ei[t] != 0.0:
-                                    indices.append(idx_p(t))
-                                    values.append(row_Ei[t])
-
-                        # eps part
-                        indices.append(idx_eps(k))
-                        values.append(-1.0)
-
-                        rhs = float(-h_pwa[k][i])
-                        num_nz = len(indices)
-                        mip.addRow(-inf, rhs, num_nz,
-                                    np.array(indices, dtype=np.int64),
-                                    np.array(values, dtype=np.double))
-
-                    # Define objective function: min eps
-                    mip.changeColCost(idx_eps(k), 1.0)
-                    
-        elif solver == "gurobi":
-
-            m = gp.Model("GNEP_LQ_MIP")
-            mip = SimpleNamespace()
-            mip.model = m
-            
-            # x variables
-            x = m.addVars(range(nx), lb=lb.tolist(), ub=ub.tolist(), vtype=gp.GRB.CONTINUOUS, name="x")
-            mip.x = x
-            p = m.addVars(range(npar), lb=pmin.tolist(), ub=pmax.tolist(), vtype=gp.GRB.CONTINUOUS, name="p") if has_params else None
-            mip.p = p
-
-            if has_ineq_constraints:
-                # lam: lam >=0
-                lam = []
-                for j in range(N):
-                    lam_j = m.addVars(range(dim_lam[j]), lb=0.0, ub=inf, vtype=gp.GRB.CONTINUOUS, name=f"lam_{j}")
-                    lam.append(lam_j)
-                # delta: binary
-                delta = m.addVars(range(ncon), vtype=gp.GRB.BINARY, name="delta")
-                mip.lam = lam
-                mip.delta = delta
-            else:
-                lam = None
-                delta = None
-            
-            if has_eq_constraints:
-                # mu: free
-                mu = []
-                for j in range(N):
-                    mu_j = m.addVars(range(dim_mu[j]), lb=-inf, ub=inf, vtype=gp.GRB.CONTINUOUS, name=f"mu_{j}")
-                    mu.append(mu_j)
-                mip.mu = mu
-            else:
-                mu = None
-            
-            if has_pwa_objective:
-                eps = m.addVars(range(nJ), lb=-inf, ub=inf, vtype=gp.GRB.CONTINUOUS, name="eps") 
-                mip.eps = eps
-
-            # ------------------------------------------------------------------
-            # 2. Add constraints
-            # ------------------------------------------------------------------
-            # (a) Qi x + Fi p + Ai^T lam_i + Q(i,-i) x(-i) = - ci
-            for j in range(N):
-                if has_ineq_constraints:
-                    Gj = G[:, j]  # constraints involving agent j
-                    nGj = np.sum(Gj)
-                if has_eq_constraints:
-                    Geqj = Geq[:, j]  # equality constraints involving agent j
-                    nGeqj = np.sum(Geqj)
-
-                KKT1 = []
-                for i in range(dim[j]):
-                    # Qx part: Q[j,:]@x = Q[j,i]@x(i) + Q[j,(-i)]@x(-i)
-                    row_Q = Q[j][cum_dim_x[j] + i, :]
-                    KKT1_i = gp.quicksum(row_Q[t]*x[t] for t in range(nx)) + c[j][cum_dim_x[j] + i]
-
-                    if has_params:
-                        # Fp part: sum_t F[j,t] * p_t
-                        row_F = F[j][idx_x(j, i), :]
-                        KKT1_i += gp.quicksum(row_F[t]*p[t] for t in range(npar))
-                        
-                    if has_ineq_constraints:
-                        # A^T lam part: sum_k A[k,j] * lam_k
-                        # A is (nA, nx), so column j is A[:, j]
-                        col_Aj = A[Gj, idx_x(j, i)]
-                        KKT1_i += gp.quicksum(col_Aj[k]*lam[j][k] for k in range(nGj))
-
-                    if has_eq_constraints:
-                        # Aeq^T mu part: sum_k Aeq[k,j] * mu_k
-                        # Aeq is (nAeq, nx), so column j is Aeq[:, j]
-                        col_Aeqj = Aeq[Geqj, idx_x(j, i)]
-                        KKT1_i += gp.quicksum(col_Aeqj[k]*mu[j][k] for k in range(nGeqj))
-                    
-                    KKT1.append(KKT1_i)
-
-                m.addConstrs((KKT1[i] == 0. for i in range(dim[j])), name=f"KKT1_agent_{j}")
-
-            if has_ineq_constraints:
-                # (b) 0 <= lam(i,j) <= M * delta(j)
-                for j in range(N):
-                    ind_lam = 0
-                    for k in range(ncon):
-                        if G[k, j]:  # agent j involved in constraint k or vGNE
-                            m.addConstr(lam[j][ind_lam] <= M * delta[k], name=f"big-M-lam_{j}_constr_{k}")
-                            ind_lam += 1
-
-                # (c) b + S p - A x <= M (1-delta)
-                for i in range(ncon):
-                    m.addConstr(b[i] + gp.quicksum(S[i,t]*p[t] for t in range(npar) if has_params) - gp.quicksum(A[i,k]*x[k] for k in range(nx)) <= M * (1. - delta[i]), name=f"big-M-slack_constr_{i}")
-
-                # (d) A x <= b + S p
-                for i in range(ncon):
-                    m.addConstr(gp.quicksum(A[i,k]*x[k] for k in range(nx)) <= b[i] + gp.quicksum(S[i,t]*p[t] for t in range(npar) if has_params), name=f"shared_ineq_constr_{i}")
-
-            if has_eq_constraints:
-                # (d2) Aeq x - Seq p = beq
-                for i in range(nconeq):
-                    m.addConstr(gp.quicksum(Aeq[i,k]*x[k] for k in range(nx)) - gp.quicksum(Seq[i,t]*p[t] for t in range(npar) if has_params) == beq[i], name=f"shared_eq_constr_{i}")
-                    
-            if variational:
-                if has_ineq_constraints:
-                    # exclude box constraints, they have their own multipliers. Shared constraints are first, indexed 0, ..., ncon-nbox-1
-                    for j in range(ncon-nbox):
-                        # indices of agents involved in constraint j
-                        ii = np.argwhere(G[j, :])
-                        i1 = int(ii[0].item())  # first agent involved
-                        for k in range(1, len(ii)):  # loop not executed if only one agent involved
-                            i2 = int(ii[k].item())  # other agent involved
-                            m.addConstr(lam[i1][lam_map[j, i1]] == lam[i2][lam_map[j, i2]], name=f"variational_ineq_constr_{j}")
-                if has_eq_constraints:
-                    for j in range(nconeq):
-                        # indices of agents involved in constraint j
-                        ii = np.argwhere(Geq[j, :])
-                        i1 = int(ii[0].item())  # first agent involved
-                        for k in range(1, len(ii)):  # loop not executed if only one agent involved
-                            i2 = int(ii[k].item())  # other agent involved
-                            m.addConstr(mu[i1][mu_map[j, i1]] == mu[i2][mu_map[j, i2]], name=f"variational_eq_constr_{j}")
-
-            if has_pwa_objective:
-                # (e) eps[k] >= D[k](i,:) x + E[k](i,:) p + h[k](i), i=1..nk
-                for k in range(nJ):
-                    for i in range(D_pwa[k].shape[0]):
-                        m.addConstr(eps[k] >= gp.quicksum(D_pwa[k][i,t]*x[t] for t in range(nx)) + gp.quicksum(E_pwa[k][i,t]*p[t] for t in range(npar) if has_params) + h_pwa[k][i], name=f"pwa_obj_constr_{k}_{i}")
-                        row_Di = D_pwa[k][i, :]
-                        if has_params:
-                            row_Ei = E_pwa[k][i, :]
-
-                J_PWA = gp.quicksum(eps[k] for k in range(nJ)) # Define objective function term: min sum(eps)
-            else:
-                J_PWA = 0.0
-            
-            if has_quad_objective:
-                J_Q = 0.5 * gp.quicksum(Q_J[i, j] * (x[i] if i < nx else p[i - nx]) * (x[j] if j < nx else p[j - nx]) for i in range(nx + npar) for j in range(nx + npar)) + gp.quicksum(c_J[i] * (x[i] if i < nx else p[i - nx]) for i in range(nx + npar))
-            else:
-                J_Q = 0.0
-                
-            m.setObjective(J_PWA + J_Q, gp.GRB.MINIMIZE)
-            
-        elif solver in vgne_solvers:
-            mip = SimpleNamespace() # store problem data in the object for use in the ADMM algorithm. It's called mip for consistency with the other solvers, even if no MILP model is created.  
+            mip = SimpleNamespace() # store problem data in the object for use in the VGNE solvers. It's called mip for consistency with the MIP solvers, even if no MILP model is created.
             mip.Q = Q
             mip.c = c
             mip.F = F
             mip.b = b
             mip.Aeq = Aeq
             mip.beq = beq
-            
+
             if solver == "lemke" and np.isinf(lb).any():
                 print("\033[1;31mWarning\033[0m: Lemke's algorithm requires finite lower bounds on variables. Setting any -inf bounds to -1.e4.")
                 lb[np.isinf(lb)] = -1.e4
@@ -952,6 +472,11 @@ class GNEP_LQ():
             For 'highs' and 'gurobi' solvers, the following options are supported:
                 time_limit : Time limit in seconds
                 mip_gap : Relative MIP gap tolerance
+                int_feas_tol : 'gurobi' only: integer feasibility tolerance IntFeasTol (default: 1e-9,
+                    the smallest value allowed by Gurobi, to prevent spurious multipliers lam <= M*delta
+                    on inactive constraints when delta is slightly larger than zero)
+                alpha_tol : only for formulation="alpha": declare that no (further) GNE exists if
+                    alpha* <= alpha_tol (default: 1e-6)
                 
             For 'qp_gnep' solver, the following options are supported (see qp_gnep.py for details):
                 proximal : Use proximal regularization
@@ -1041,6 +566,7 @@ class GNEP_LQ():
                 delta = binary variables for shared inequalities (if any)
                 mu = list of Lagrange multipliers for equalities for each agent (if any)
                 eps = optimal value of the objective function (if xdes is provided)
+                alpha = optimal scaling alpha* in (alpha_tol, 1] (only for formulation="alpha", otherwise None)
                 G = boolean matrix indicating which constraints involve which agents (if any inequalities)
                 Geq = boolean matrix indicating which equalities involve which agents (if any equalities)
                 status_str = HiGHS MIP model status (or other solver status) as string
@@ -1049,20 +575,7 @@ class GNEP_LQ():
         (C) 2025-2026 Alberto Bemporad
         """
 
-        nx = self.nx
-        npar = self.npar
-        ncon = self.ncon
-        nconeq = self.nconeq
-        nbox = self.nbox
         N = self.N
-        A = self.A
-        if self.is_mip:
-            G = self.G
-            Geq = self.Geq
-            dim_lam = self.dim_lam
-            dim_mu = self.dim_mu
-
-        pmin = self.pmin
 
         if not self.has_ineq_constraints and max_solutions > 1:
             print(
@@ -1074,155 +587,7 @@ class GNEP_LQ():
             max_solutions = 1
 
         if self.is_mip:
-            if verbose >= 1:
-                print("Solving MIP problem ...")
-
-            if solver_options is None:
-                solver_options = {}
-
-            if self.solver == 'highs':
-                highspy = get_highspy()
-                idx_lam = self.idx_lam
-                idx_mu = self.idx_mu
-                idx_delta = self.idx_delta
-                idx_eps = self.idx_eps
-                inf = highspy.kHighsInf
-                if verbose < 2:
-                    self.mip.setOptionValue("log_to_console", False)
-                    
-                if "time_limit" in solver_options:
-                    self.mip.setOptionValue("time_limit", solver_options["time_limit"])
-                if "mip_gap" in solver_options:
-                    self.mip.setOptionValue("mip_rel_gap", solver_options["mip_gap"])
-
-            else:
-                gp = get_gurobi()
-                self.mip.model.setParam('OutputFlag', verbose >=2)
-                
-                if "time_limit" in solver_options:
-                    self.mip.model.setParam('TimeLimit', solver_options["time_limit"])
-                if "mip_gap" in solver_options:
-                    self.mip.model.setParam('MIPGap', solver_options["mip_gap"])
-
-            x = None
-            p = None
-            lam = None
-            delta = None
-            mu = None
-            eps = None
-
-            go = True
-            solutions = []  # store found solutions
-            found = 0
-            while go and (found < max_solutions):
-
-                t0 = time.perf_counter()
-                
-                if self.solver == 'highs':
-                    status = self.mip.run()
-                    model_status = self.mip.getModelStatus()
-                    status_str = self.mip.modelStatusToString(model_status)
-
-                    if (status != highspy.HighsStatus.kOk) or (model_status != highspy.HighsModelStatus.kOptimal):
-                        if verbose >= 1:
-                            print(f"HiGHS solver status: {status_str}")
-                        go = False
-                else:
-                    self.mip.model.optimize()
-                    go = (self.mip.model.status == gp.GRB.OPTIMAL)
-                    status_str = 'optimal solution found' if go else 'not solved'
-                    
-                t0 = time.perf_counter() - t0
-
-                if go:
-                    found += 1
-                    if self.solver == 'highs':
-                        sol = self.mip.getSolution()
-                        x_full = np.array(sol.col_value, dtype=float)
-                    else:
-                        x_full = np.array(list(self.mip.model.getAttr('X', self.mip.x).values()))
-
-                    if verbose == 1 and max_solutions > 1:
-                        print(".", end="")
-                        if found % 50 == 0 and found > 0:
-                            print("")
-
-                    # Extract slices
-                    x = x_full[0:nx].reshape(-1)
-                    if self.has_params:
-                        if self.solver == 'highs':
-                            p = x_full[nx:nx+npar].reshape(-1)
-                        else:
-                            p = np.array(list(self.mip.model.getAttr('X', self.mip.p).values()))
-                    else:
-                        p = pmin  # fixed p (or None)
-
-                    if self.has_ineq_constraints:
-                        if self.solver == 'highs':
-                            delta = x_full[idx_delta(0):idx_delta(ncon)].reshape(-1)
-                        else:
-                            delta = np.array(list(self.mip.model.getAttr('X', self.mip.delta).values()))
-                        # Round delta to {0,1} just in case
-                        delta = 0 + (delta > 0.5)
-                        
-                        lam = []
-                        for j in range(N):
-                            lam_j = np.zeros(ncon)
-                            if self.solver == 'highs':
-                                lam_j[G[:, j]] = x_full[idx_lam(
-                                    j, 0):idx_lam(j, dim_lam[j])]
-                            else:
-                                lam_j[G[:, j]] = np.array(list(self.mip.model.getAttr('X', self.mip.lam[j]).values()))
-                            lam_g = lam_j[:ncon - nbox]  # exclude box constraints
-                            # add only multipliers for box constraints involving agent j
-                            # Start with finite lower bounds
-                            for k in range(ncon - nbox, ncon):
-                                if G[k, j] and sum(A[k, :]) < -0.5:
-                                    lam_g = np.hstack((lam_g, lam_j[k]))
-                            for k in range(ncon - nbox, ncon):
-                                if G[k, j] and sum(A[k, :]) > 0.5:
-                                    lam_g = np.hstack((lam_g, lam_j[k]))
-                            lam.append(lam_g.reshape(-1))
-
-                    if self.has_eq_constraints:
-                        mu = []
-                        for j in range(N):
-                            mu_j = np.zeros(nconeq)
-                            if self.solver == 'highs':
-                                mu_j[Geq[:, j]] = x_full[idx_mu(
-                                    j, 0):idx_mu(j, dim_mu[j])]
-                            else:
-                                mu_j[Geq[:, j]] = np.array(list(self.mip.model.getAttr('X', self.mip.mu[j]).values()))
-                            mu.append(mu_j.reshape(-1))
-
-                    if self.has_pwa_objective:
-                        if self.solver == 'highs':
-                            eps = np.array(x_full[idx_eps(0):idx_eps(self.nJ)]).reshape(-1)
-                        else:
-                            eps = np.array(list(self.mip.model.getAttr('X', self.mip.eps).values()))
-
-                    solutions.append(SimpleNamespace(x=x, p=p, lam=lam, delta=delta, mu=mu,
-                                    eps=eps, status_str=status_str, G=G, Geq=Geq, elapsed_time=t0))
-
-                    if found < max_solutions:
-                        # Append no-good constraint to exclude this delta in future iterations
-                        # sum_{i: delta_k(i)=1} delta(i) - sum_{i: delta_k(i)=0} delta(i) <= -1 + sum(delta_k(i))
-                        if self.solver == 'highs':
-                            indices = np.array([idx_delta(k)
-                                            for k in range(ncon)], dtype=np.int64)
-                            values = np.ones(ncon, dtype=np.double)
-                            values[delta < 0.5] = -1.0
-                            lower = -inf
-                            upper = np.sum(delta) - 1.
-                            self.mip.addRow(lower, upper, len(
-                                indices), indices, values)
-                        else:
-                            self.mip.model.addConstr(
-                                gp.quicksum(self.mip.delta[k] if delta[k] > 0.5 else -self.mip.delta[k] for k in range(ncon)) <= - 1. + np.sum(delta),
-                                name=f"no_good_cut_{found}")
-
-            if verbose == 1:
-                print(f" done. {found} combinations found")
+            solutions = self.mip.solve(max_solutions=max_solutions, verbose=verbose, solver_options=solver_options)
         
         else:
             if verbose >= 1:
@@ -1364,6 +729,7 @@ class GNEP_LQ():
             sol.p = self.single_p            
             sol.eps = None
             sol.delta = None
+            sol.alpha = None
 
             solutions = [sol]
             

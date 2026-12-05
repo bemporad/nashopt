@@ -15,7 +15,7 @@ where F[si:ei, :] = Q[i][si:ei, :] and f[si:ei] = c[i][si:ei].
 The KKT system is solved as a QP, either directly or via proximal point iterations,
 each one solving a QP. The only assumption is mere monotonicity of the pseudogradient matrix F.
 
-[1] A. Bemporad, T. Tatarenko, "Solving Monotone Linear-Quadratic Generalized Nash Equilibrium Problems via Quadratic Programming," arXiv preprint 2608.07336, 2026
+[1] A. Bemporad, T. Tatarenko, "On Solving Monotone Linear-Quadratic Generalized Nash Equilibrium Problems via Quadratic Programming," arXiv preprint 2608.07336, 2026
 
 (C) 2026 A. Bemporad
 """
@@ -32,7 +32,7 @@ from types import SimpleNamespace
 def qp_gnep(
     dim, Q, c, A=None, b=None, lb=None, ub=None, Aeq=None, beq=None,
     proximal=True, solver="daqp", rho=1.e-4, tol=1e-4, maxiter=1000, hessian_reg=1e-8, verbose=False,
-    reduced=True, anderson=False, guler=True
+    reduced=True, anderson=False, guler=True, warm_start=True
 ):
     """
     KKT-based QP solver for the variational GNE of a LQ game,
@@ -78,8 +78,9 @@ def qp_gnep(
     reduced : bool
         If True, eliminate x (and nu) via the stationarity and equality-constraint
         conditions and solve the condensed dual QP in lambda only (eq:QP_dual),
-        then recover x from eq:elim_x.  Requires F to be invertible and, when
-        equality constraints are present, Aeq to have full row rank.
+        then recover x and mu from [x; mu] = K^{-1} [-f - A' lambda; beq], where
+        K = [F Aeq'; Aeq 0]. Requires K to be nonsingular (F may be singular when
+        equality constraints are present; K = F when there are none).
         Implemented for solver="daqp" and solver="clarabel".
     anderson : bool
         If True, use Anderson acceleration instead of proximal-point iterations.
@@ -87,7 +88,10 @@ def qp_gnep(
     guler : bool
         If True, use accelerated proximal-point iterations with constant rho (not Anderson acceleration), 
         as described in (Güler, 1992). Only implemented for solver="daqp".
-        
+    warm_start : bool
+        If True (default), each proximal QP solved by DAQP is warm-started from the
+        active set of the previous one. If False, every proximal QP is solved cold.
+
     Returns
     -------
     SimpleNamespace with fields:
@@ -95,12 +99,19 @@ def qp_gnep(
         lam          : ndarray -- Lagrange multipliers for inequality constraints
         mu           : ndarray -- Lagrange multipliers for equality constraints
         elapsed_time : float   -- wall-clock seconds (excluding setup)
+        setup_time   : float   -- wall-clock seconds of setup (building F, f, folding bounds,
+                                  and, if reduced=True, factorizing K and forming the
+                                  reduced QP data)
         status_str   : str     -- 'converged', 'max_iterations_reached', or 'solver_failed'
         num_iters    : int     -- for solver="daqp", total number of QP-solver (active-set)
                                   iterations summed over all QPs solved; for other solvers,
                                   number of proximal-point outer iterations
-        info         : dict    -- {'converged': bool, 'final_gap': float}
+        info         : dict    -- {'converged': bool, 'final_gap': float, 'prox_iters': int};
+                                  prox_iters is the number of outer proximal-point iterations
+                                  actually run (1 when proximal=False)
     """
+
+    t_setup0 = time.perf_counter()
 
     if solver is None:
         solver = "daqp" if proximal else "clarabel"
@@ -149,50 +160,50 @@ def qp_gnep(
     #   min  (1/2) z^T Q1 z + c1^T z
     #   s.t. A1 z <= b1,  Aeq1 z = beq1
     # solve_qp uses (1/2) z^T P z, so pass P = F+F.T for the x block.
-    _reg = 0.0 if proximal else hessian_reg
-    Q1 = sp(block_diag(F + F.T + _reg * np.eye(nvar), _reg * np.eye(nAA + nAeq)))
     c1 = np.concatenate((f, bb, _beq))
-    A1 = sp(np.vstack((
-        np.hstack((AA,  np.zeros((nAA, nAA + nAeq)))),   # A x <= b
-        np.hstack((np.zeros((nAA, nvar)), -np.eye(nAA), np.zeros((nAA, nAeq))))  # lambda >= 0
-    )))
-    b1 = np.concatenate((bb, np.zeros(nAA)))
-    Aeq1 = sp(np.vstack((
-        np.hstack((_Aeq, np.zeros((nAeq, nAA + nAeq)))),     # Aeq x = beq
-        np.hstack((F, AA.T, _Aeq.T))                          # stationarity: F x + f + A^T lam + Aeq^T mu = 0
-    )))
-    beq1 = np.concatenate((_beq, -f))
+    if solver != "daqp" and not reduced:
+        # sparse KKT data only needed by Clarabel/qpsolvers on the full QP
+        _reg = 0.0 if proximal else hessian_reg
+        if solver != "clarabel":
+            Q1 = sp(block_diag(F + F.T + _reg * np.eye(nvar), _reg * np.eye(nAA + nAeq)))
+        A1 = sp(np.vstack((
+            np.hstack((AA,  np.zeros((nAA, nAA + nAeq)))),   # A x <= b
+            np.hstack((np.zeros((nAA, nvar)), -np.eye(nAA), np.zeros((nAA, nAeq))))  # lambda >= 0
+        )))
+        b1 = np.concatenate((bb, np.zeros(nAA)))
+        Aeq1 = sp(np.vstack((
+            np.hstack((_Aeq, np.zeros((nAeq, nAA + nAeq)))),     # Aeq x = beq
+            np.hstack((F, AA.T, _Aeq.T))                          # stationarity: F x + f + A^T lam + Aeq^T mu = 0
+        )))
+        beq1 = np.concatenate((_beq, -f))
 
     if reduced:
-        # Compute P and x0 via LU decompositions (Algorithm 1).
-        # P = F^{-1} - F^{-1}E^T M^{-1} E F^{-1},  E = _Aeq,  M = E F^{-1} E^T
-        lu_F, piv_F = lu_factor(F)
-        U_diag = np.diag(lu_F[:nvar, :nvar])
-        is_singular = np.any(U_diag == 0)
-        if is_singular:
-            raise ValueError("F is singular; cannot use reduced formulation. Set reduced=False")
+        # [x(lambda); mu(lambda)] = K^{-1} [-f - A' lambda; beq],  K = [F Aeq'; Aeq 0]:
+        #   x(lambda) = x0 - P A' lambda,  mu(lambda) = mu0 + mu_lam_coeff lambda,
+        # with P = (1,1) block of K^{-1}. Only K must be nonsingular.
         if nAeq == 0:
-            P = lu_solve((lu_F, piv_F), np.eye(nvar))
-            x0 = lu_solve((lu_F, piv_F), -f)
+            KK = F
         else:
-            Y = lu_solve((lu_F, piv_F), _Aeq.T)          # F^{-1} E^T,  n x q
-            M_eq = _Aeq @ Y                               # E F^{-1} E^T,  q x q
-            lu_M, piv_M = lu_factor(M_eq)
-            Z = lu_solve((lu_F, piv_F), _Aeq.T, trans=1).T  # E F^{-1},  q x n
-            C = lu_solve((lu_M, piv_M), Z)                # M^{-1} E F^{-1},  q x n
-            Q_mat = np.eye(nvar) - _Aeq.T @ C            # I - E^T M^{-1} E F^{-1},  n x n
-            P = lu_solve((lu_F, piv_F), Q_mat)            # F^{-1} Q,  n x n
-            x0 = -P @ f + Y @ lu_solve((lu_M, piv_M), _beq)
-
-        # Recover mu = mu0 + mu_lam_coeff @ lambda from the stationarity condition
-        # Aeq x = beq combined with x = -F^{-1}(f + AA^T lambda + Aeq^T mu):
-        #   mu = -M_eq^{-1} (Z f + beq) - M_eq^{-1} Z AA^T lambda,  Z = Aeq F^{-1}
-        if nAeq > 0:
-            mu0 = -lu_solve((lu_M, piv_M), Z @ f + _beq)
-            mu_lam_coeff = -lu_solve((lu_M, piv_M), Z @ AA.T)
-        else:
+            KK = np.block([[F, _Aeq.T], [_Aeq, np.zeros((nAeq, nAeq))]])
+        lu_K, piv_K = lu_factor(KK, check_finite=False)
+        U_diag = np.abs(np.diag(lu_K))
+        if U_diag.min() <= 1e-12 * max(U_diag.max(), 1.):
+            if nAeq == 0:
+                raise ValueError("F is singular; cannot use reduced formulation. Set reduced=False")
+            raise ValueError("[F Aeq'; Aeq 0] is singular; cannot use reduced formulation. Set reduced=False")
+        if nAeq == 0:
+            P = lu_solve((lu_K, piv_K), np.eye(nvar))
+            x0 = lu_solve((lu_K, piv_K), -f)
             mu0 = np.zeros(0)
             mu_lam_coeff = np.zeros((0, nAA))
+        else:
+            S = lu_solve((lu_K, piv_K), np.vstack((np.eye(nvar), np.zeros((nAeq, nvar)))))
+            P = S[:nvar, :]                 # (1,1) block of K^{-1}
+            K21 = S[nvar:, :]               # (2,1) block of K^{-1}
+            s0 = lu_solve((lu_K, piv_K), np.concatenate((-f, _beq)))
+            x0 = s0[:nvar]
+            mu0 = s0[nvar:]
+            mu_lam_coeff = -K21 @ AA.T
 
         if nAA == 0:
             t_start = time.perf_counter()
@@ -202,9 +213,10 @@ def qp_gnep(
                 lam = np.zeros(0),
                 mu = mu0,
                 elapsed_time=elapsed,
+                setup_time=t_start - t_setup0,
                 status_str="converged",
                 num_iters=0,
-                info={"converged": True, "final_gap": 0.0}
+                info={"converged": True, "final_gap": 0.0, "prox_iters": 0}
             )
 
         # Condensed dual QP in lambda (eq:QP_dual):
@@ -269,7 +281,7 @@ def qp_gnep(
                     
                     # Evaluate complimentarity slackness violation gap = lambda'(b-Ax)
                     x_sol = x0 - P @ AA.T @ lam_y
-                    gap = lam_y * (bb - AA @ x_sol)
+                    gap = lam_y @ (bb - AA @ x_sol)
                     if verbose:
                         print(f"  qp_gnep iter {j}: compl. slackness violation = {gap:.2e}")
                     if gap < tol:
@@ -308,6 +320,7 @@ def qp_gnep(
                 sense = sense_red0.copy()
                 status_str = "max_iterations_reached"
                 gap = np.nan
+                j = 0
 
                 for j in range(1, maxiter + 1):
                     lam_new, cost_new, flag, info = model.solve()
@@ -320,11 +333,13 @@ def qp_gnep(
                         status_str = "solver_failed"
                         break
 
-                    # Evaluate complimentarity slackness violation gap = lambda'(b-Ax) from QP's optimal cost
-                    if not guler:
-                        gap = np.maximum(cost_new -.5*rho*np.sum((lam_new - lam)**2),0.)
-                    else:
-                        gap = np.maximum(cost_new -.5*rho*np.sum((lam_new - y)**2),0.)
+                    # Evaluate complementarity slackness violation gap = lambda'(b-Ax) from QP's optimal cost.
+                    # DAQP returns 1/2 lam'H lam + f'lam with f = q_d - rho*center, i.e., the proximal
+                    # objective minus the constant rho/2*||center||^2, which must be added back.
+                    center = y if guler else lam
+                    gap = np.maximum(cost_new + .5*rho*(center @ center)
+                                     - .5*rho*np.sum((lam_new - center)**2), 0.)
+                    if guler:
                         lam_prev = lam.copy()
                     lam = lam_new
                     x_sol = x0 - P @ AA.T @ lam
@@ -346,9 +361,9 @@ def qp_gnep(
                         theta_prev = theta
                         theta = theta_prev * (np.sqrt(theta_prev**2 + 4.0) - theta_prev) / 2.0
                         y = lam + theta * (1.0 / theta_prev - 1.0) * (lam - lam_prev)
-                        model.update(f=q_d - rho * y, sense=sense)
+                        model.update(f=q_d - rho * y, sense=sense if warm_start else sense_red0)
                     else:
-                        model.update(f=q_d - rho * lam, sense=sense)
+                        model.update(f=q_d - rho * lam, sense=sense if warm_start else sense_red0)
             else:
                 # Case 2: reduced, no proximal
                 H_daqp_red = 2 * M_s_dual
@@ -373,9 +388,10 @@ def qp_gnep(
                 lam=lam,
                 mu=mu,
                 elapsed_time=elapsed,
+                setup_time=t_start - t_setup0,
                 status_str=status_str,
                 num_iters=total_qp_iters,
-                info={"converged": status_str == "converged", "final_gap": float(gap)}
+                info={"converged": status_str == "converged", "final_gap": float(gap), "prox_iters": j}
             )
 
         # Non-reduced: KKT QP in z = [x; lambda; mu]
@@ -458,9 +474,9 @@ def qp_gnep(
                     theta = theta_prev * (np.sqrt(theta_prev**2 + 4.0) - theta_prev) / 2.0
                     y = z + theta * (1.0 / theta_prev - 1.0) * (z - z_prev)
                     z_prev = z.copy()
-                    model.update(f=c1 - rho * y, sense=sense)
+                    model.update(f=c1 - rho * y, sense=sense if warm_start else sense0)
                 else:
-                    model.update(f=c1 - rho * z, sense=sense)
+                    model.update(f=c1 - rho * z, sense=sense if warm_start else sense0)
         else:
             # Case 4: non-reduced, no proximal
             H_daqp = block_diag(F + F.T, np.zeros((nAA + nAeq, nAA + nAeq)))
@@ -543,9 +559,10 @@ def qp_gnep(
                 lam=lam,
                 mu=mu,
                 elapsed_time=elapsed,
+                setup_time=t_start - t_setup0,
                 status_str=status_str,
                 num_iters=j,
-                info={"converged": status_str == "converged", "final_gap": float(gap)}
+                info={"converged": status_str == "converged", "final_gap": float(gap), "prox_iters": j}
             )
 
         # Non-reduced: build full KKT constraint matrix and cones
@@ -636,7 +653,8 @@ def qp_gnep(
         lam=z[nvar:nvar+nAA],
         mu=z[nvar+nAA:nx],
         elapsed_time=elapsed,
+        setup_time=t_start - t_setup0,
         status_str=status_str,
         num_iters=total_qp_iters if total_qp_iters is not None else j,
-        info={"converged": status_str == "converged", "final_gap": float(gap)}
+        info={"converged": status_str == "converged", "final_gap": float(gap), "prox_iters": j}
     )
