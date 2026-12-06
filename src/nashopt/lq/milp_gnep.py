@@ -12,6 +12,15 @@ from types import SimpleNamespace
 from .._common.optional_deps import get_gurobi, get_highspy
 
 FORMULATIONS = ["bigM", "alpha"]
+# Default early-stopping target of the "alpha" formulation:
+# alpha_target = min(1, max(ALPHA_TARGET_MIN, ALPHA_TARGET_RATIO * alpha_tol)), which is 1e-2 for
+# the default alpha_tol = 1e-6 and always exceeds alpha_tol (since alpha_tol < 1)
+ALPHA_TARGET_MIN = 1.e-2
+ALPHA_TARGET_RATIO = 10.
+
+
+def default_alpha_target(alpha_tol):
+    return min(1., max(ALPHA_TARGET_MIN, ALPHA_TARGET_RATIO * alpha_tol))
 
 
 def check_formulation(formulation):
@@ -65,7 +74,8 @@ class LQ_GNEP_MILP():
         where X and U are free (finite bounds on x are part of A X <= alpha b). The constraints are
         those of the big-M formulation with M = 1 and the constant terms c, b, beq multiplied by alpha.
         The MILP is always feasible (alpha = 0, X = 0, L = 0, U = 0, any delta) and alpha is maximized
-        to optimality, without imposing any positive lower bound on alpha. Any feasible point with
+        (possibly stopping early, see alpha_target below), without imposing any positive lower bound
+        on alpha. Any feasible point with
         alpha > 0 gives a GNE x = X/alpha, lam = L/alpha, mu = U/alpha, with delta(j) = 1 iff the j-th
         constraint is active. Conversely, any GNE is feasible for the MILP after scaling it by
         alpha = min(1, 1/max(lam(i,j), b(j) - A(j,:) x)) > 0, so that alpha* > 0 if and only if the
@@ -79,6 +89,21 @@ class LQ_GNEP_MILP():
         solver closed the optimality gap: if a large mip_gap is specified, a warning is printed when
         the dual bound on alpha* exceeds alpha_tol. This formulation is only available for pure
         (non-parametric) GNEPs without game-design objective.
+
+        By default, the MIP solver is stopped as soon as a feasible point with alpha >= alpha_target
+        is found, without proving optimality (solver option alpha_target in (alpha_tol, 1], default
+        min(1, max(1e-2, 10*alpha_tol)), i.e., 1e-2 for the default alpha_tol = 1e-6; implemented
+        via HiGHS objective_target and Gurobi BestObjStop). This is a stopping
+        criterion, not a constraint: if no GNE with alpha >= alpha_target exists, alpha is still
+        maximized to optimality. The GNE returned after an early stop satisfies
+        max(lam(i,j), inequality slack) <= 1/alpha <= 1/alpha_target, as in the big-M formulation
+        with M = 1/alpha_target, but is in general a different GNE than the one that maximizes alpha.
+        Note, however, that the larger alpha, the smaller the bound 1/alpha on the Lagrange
+        multipliers and slacks at the solution, and the smaller the amplification of numerical
+        errors in x = X/alpha: the GNE with the smallest multipliers and slacks is obtained by
+        maximizing alpha to optimality, i.e., by setting alpha_target = None, at the price of a
+        longer solution time. The default target is always at least an order of magnitude larger
+        than alpha_tol, the threshold below which alpha is considered zero.
 
         In both formulations, delta(j) = 1 means that the j-th inequality constraint is active.
         Finite variable bounds are embedded into the inequality constraints (A, b, S) as the last
@@ -768,13 +793,20 @@ class LQ_GNEP_MILP():
                     lam(i,j) <= M*delta(j) on an inactive constraint.
                 alpha_tol : "alpha" formulation only: the GNEP is declared to have no (further)
                     solution if alpha* <= alpha_tol (default: 1e-6). No lower bound is imposed on alpha.
+                alpha_target : "alpha" formulation only: stop the MIP solver as soon as a feasible
+                    point with alpha >= alpha_target is found, without proving optimality (default:
+                    min(1, max(1e-2, 10*alpha_tol)), i.e., 1e-2 for the default alpha_tol). Must
+                    satisfy alpha_tol < alpha_target <= 1. Set alpha_target = None to maximize alpha
+                    to optimality, which gives the GNE with the smallest multipliers and slacks,
+                    since max(lam(i,j), inequality slack) <= 1/alpha.
 
         Returns
         -------
         solutions : list of SimpleNamespace
             List (possibly empty) of solutions, each with fields x, p, lam, delta, mu, eps,
             alpha, status_str, G, Geq, elapsed_time (see GNEP_LQ.solve). The field alpha is the
-            optimal scaling alpha* in (alpha_tol, 1] of the "alpha" formulation (None for "bigM").
+            scaling alpha in (alpha_tol, 1] of the "alpha" formulation (None for "bigM"): the
+            optimal alpha* if alpha_target is None, otherwise alpha* or any alpha >= alpha_target.
 
         (C) 2025-2026 Alberto Bemporad
         """
@@ -802,6 +834,15 @@ class LQ_GNEP_MILP():
             alpha_tol = solver_options.get("alpha_tol", 1e-6)
             if not 0. <= alpha_tol < 1.:
                 raise ValueError("alpha_tol must be in [0,1)")
+        alpha_target = solver_options.get("alpha_target", None)
+        if alpha_target is not None:
+            if not is_alpha:
+                raise ValueError("alpha_target is only available for formulation='alpha'")
+            alpha_target = float(alpha_target)
+            if not alpha_tol < alpha_target <= 1.:
+                raise ValueError("alpha_target must be in (alpha_tol,1]")
+        elif is_alpha and "alpha_target" not in solver_options:
+            alpha_target = default_alpha_target(alpha_tol)  # default early stopping, > alpha_tol
 
         if verbose >= 1:
             print("Solving MIP problem ...")
@@ -820,6 +861,11 @@ class LQ_GNEP_MILP():
                 self.model.setOptionValue("time_limit", solver_options["time_limit"])
             if "mip_gap" in solver_options:
                 self.model.setOptionValue("mip_rel_gap", solver_options["mip_gap"])
+            if is_alpha:
+                # early stop when alpha >= alpha_target, i.e., -alpha <= -alpha_target (min -alpha);
+                # always set, since the model is reused across calls (-inf = disabled)
+                self.model.setOptionValue("objective_target",
+                                          -alpha_target if alpha_target is not None else -inf)
 
         else:
             gp = get_gurobi()
@@ -830,6 +876,11 @@ class LQ_GNEP_MILP():
             if "mip_gap" in solver_options:
                 self.model.setParam('MIPGap', solver_options["mip_gap"])
             self.model.setParam('IntFeasTol', solver_options.get("int_feas_tol", 1e-9))
+            if is_alpha:
+                # early stop when alpha >= alpha_target (max alpha); always set, since the model
+                # is reused across calls (+inf = disabled for a maximization problem)
+                self.model.setParam('BestObjStop',
+                                    alpha_target if alpha_target is not None else gp.GRB.INFINITY)
 
         x = None
         p = None
@@ -851,14 +902,25 @@ class LQ_GNEP_MILP():
                 model_status = self.model.getModelStatus()
                 status_str = self.model.modelStatusToString(model_status)
 
-                if (status != highspy.HighsStatus.kOk) or (model_status != highspy.HighsModelStatus.kOptimal):
+                target_reached = (alpha_target is not None and
+                                  model_status == highspy.HighsModelStatus.kObjectiveTarget)
+                if (status != highspy.HighsStatus.kOk) or not (
+                        model_status == highspy.HighsModelStatus.kOptimal or target_reached) or \
+                        not self.model.getSolution().value_valid:
                     if verbose >= 1:
                         print(f"HiGHS solver status: {status_str}")
                     go = False
             else:
                 self.model.optimize()
-                go = (self.model.status == gp.GRB.OPTIMAL)
-                status_str = 'optimal solution found' if go else 'not solved'
+                target_reached = (alpha_target is not None and
+                                  self.model.status == gp.GRB.USER_OBJ_LIMIT)
+                go = (self.model.status == gp.GRB.OPTIMAL or target_reached) and self.model.SolCount > 0
+                if not go:
+                    status_str = 'not solved'
+                elif target_reached:
+                    status_str = 'objective target reached'
+                else:
+                    status_str = 'optimal solution found'
 
             t0 = time.perf_counter() - t0
 

@@ -477,7 +477,18 @@ class GNEP_LQ():
                     on inactive constraints when delta is slightly larger than zero)
                 alpha_tol : only for formulation="alpha": declare that no (further) GNE exists if
                     alpha* <= alpha_tol (default: 1e-6)
-                
+                alpha_target : only for formulation="alpha": stop the MIP solver as soon as a GNE
+                    with scaling alpha >= alpha_target is found, i.e., with all multipliers and
+                    inequality slacks <= 1/alpha_target, without proving that alpha is maximal
+                    (default: min(1, max(1e-2, 10*alpha_tol)), i.e., 1e-2 for the default alpha_tol,
+                    so that the default target always exceeds alpha_tol by at least an order of
+                    magnitude). This is a stopping criterion, not a constraint: if no such GNE
+                    exists, alpha is still maximized. Note, however, that the larger alpha, the
+                    smaller the Lagrange multipliers and slacks at the solution, since they are
+                    bounded by 1/alpha: set alpha_target = None to maximize alpha to optimality and
+                    get the GNE with the smallest multipliers and slacks, at the price of a longer
+                    solution time. Must satisfy alpha_tol < alpha_target <= 1.
+
             For 'qp_gnep' solver, the following options are supported (see qp_gnep.py for details):
                 proximal : Use proximal regularization
                 solver : Solver to use
@@ -566,7 +577,8 @@ class GNEP_LQ():
                 delta = binary variables for shared inequalities (if any)
                 mu = list of Lagrange multipliers for equalities for each agent (if any)
                 eps = optimal value of the objective function (if xdes is provided)
-                alpha = optimal scaling alpha* in (alpha_tol, 1] (only for formulation="alpha", otherwise None)
+                alpha = scaling alpha in (alpha_tol, 1] (only for formulation="alpha", otherwise None):
+                    the optimal alpha* if alpha_target = None, otherwise alpha* or any alpha >= alpha_target
                 G = boolean matrix indicating which constraints involve which agents (if any inequalities)
                 Geq = boolean matrix indicating which equalities involve which agents (if any equalities)
                 status_str = HiGHS MIP model status (or other solver status) as string
