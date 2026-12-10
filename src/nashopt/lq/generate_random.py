@@ -42,7 +42,23 @@ def generate_random(
 
         J_i(x) = 0.5 x^T Q_i x + c_i^T x_i
 
-    w.r.t. x_i given x_-i, where Q_i is symmetric positive semidefinite and c_i is a linear term.
+    w.r.t. x_i given x_-i, where the block of Q_i associated with x_i is symmetric positive
+    semidefinite, so that J_i is convex in x_i, and c_i is a linear term.
+
+    The pseudogradient matrix G (Q_i collects the rows of G associated with x_i) has symmetric
+    part S = 0.5*(G+G.T) with min eigenvalue mu, built as follows:
+
+    - mu >= 0: S = C'C + (mu - lambda_min(C'C)) I, with C random upper triangular. Every
+      diagonal block S_ii is positive semidefinite.
+    - mu < 0: the previous construction can make the diagonal blocks S_ii indefinite (for
+      scalar players, S_11 = C_11^2 - lambda_min(C'C) + mu is negative in most draws), so
+      instead S = mu u u' + t P, where u is the eigenvector of C'C associated with
+      lambda_min(C'C), with each block rescaled so that ||u_i||^2 = dim[i]/nvar,
+      P = Pi (C'C + I) Pi, Pi = I - u u', and t >= 1 is the smallest scaling (times 1 + 1e-6)
+      such that every block S_ii = mu u_i u_i' + t P_ii is positive semidefinite, i.e.,
+      t >= -mu u_i' P_ii^{-1} u_i. As P_ii >= I - u_i u_i', t <= max(1, -mu max_i dim[i]/(nvar-dim[i]))
+      up to the factor 1 + 1e-6. The eigenvalues of S are mu (eigenvector u) and values >= t > 0.
+      Requires N >= 2, as a single player with mu < 0 would have a nonconvex cost.
 
     The shared constraints are
 
@@ -70,7 +86,8 @@ def generate_random(
     seed : int or None
         Random seed.
     mu : float
-        Desired lower bound on min eigenvalue of 0.5*(G+G.T), i.e., the monotonicity constant.
+        Min eigenvalue of 0.5*(G+G.T), i.e., the monotonicity constant. If mu < 0, the game is
+        not monotone, but each J_i is still convex in x_i (see above).
     inactive_slack_min, inactive_slack_max : float
         Range for strictly positive slacks of inactive inequalities.
     lambda_min, lambda_max : float
@@ -102,6 +119,8 @@ def generate_random(
         raise ValueError("q must be nonnegative.")
     if not (0 <= m_act <= m):
         raise ValueError("m_act must satisfy 0 <= m_act <= m.")
+    if mu < 0 and N < 2:
+        raise ValueError("mu < 0 requires at least two players (player convexity).")
 
     nvar = sum(dim)
     if not (0 <= n_box <= nvar):
@@ -120,7 +139,8 @@ def generate_random(
     # ------------------------------------------------------------
     # 2. Generate quadratic cost matrices Q_i.
     #
-    # Q = C'C + D - D' + (mu-lambda_min(C'C))*I
+    # mu >= 0: G = C'C + D - D' + (mu-lambda_min(C'C))*I
+    # mu < 0:  G = mu*u*u' + t*P + D - D', see the docstring
     # ------------------------------------------------------------
     
     C = rng.standard_normal((nvar, nvar))
@@ -133,8 +153,30 @@ def generate_random(
     D = rng.standard_normal((nvar, nvar))
     D = np.where(block_mask_D, D, 0.0) # Make block strictly lower triangular
         
-    eig_min = np.linalg.eigvalsh(CtC).min()
-    G = CtC + D - D.T + (mu - eig_min) * np.eye(nvar) # Pseudogradient matrix 
+    if mu >= 0:
+        eig_min = np.linalg.eigvalsh(CtC).min()
+        G = CtC + D - D.T + (mu - eig_min) * np.eye(nvar) # Pseudogradient matrix
+    else:
+        # Non-monotone case: keep min eig(S) = mu and every diagonal block S_ii PSD
+        u = np.linalg.eigh(CtC)[1][:, 0]
+        for i in range(N):
+            si, ei = offsets[i], offsets[i + 1]
+            nu = np.linalg.norm(u[si:ei])
+            if nu > 0.0:
+                u[si:ei] *= np.sqrt(dim[i] / nvar) / nu
+            else:
+                u[si:ei] = np.sqrt(1.0 / nvar)
+        Pi = np.eye(nvar) - np.outer(u, u)
+        P = Pi @ (CtC + np.eye(nvar)) @ Pi
+        P = 0.5 * (P + P.T)
+        t = 1.0
+        for i in range(N):
+            si, ei = offsets[i], offsets[i + 1]
+            ui = u[si:ei]
+            t = max(t, -mu * float(ui @ np.linalg.solve(P[si:ei, si:ei], ui)))
+        t *= 1.0 + 1e-6
+        S = mu * np.outer(u, u) + t * P
+        G = S + D - D.T # Pseudogradient matrix
     
     Q_agents = []
     for i in range(N):

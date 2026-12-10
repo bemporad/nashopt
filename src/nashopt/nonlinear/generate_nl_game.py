@@ -4,7 +4,7 @@ convex shared inequality constraints.
 
 generate_nl_game() first calls generate_random() to build the quadratic costs as in [1], the shared
 linear inequality/equality constraints, and the box constraints of a variational GNE with a
-known equilibrium x_star (exactly as in examples/linear_quadratic/example_random.py), and then
+known equilibrium x_star (as in examples/linear_quadratic/example_random.py), and then
 adds on top of that game the nonlinear convex shared inequality constraints
 
     log(sum_{k=1}^{n_exp_terms[s]} exp(a_exp_s[k,:] . x + b_exp_s[k])) <= c_exp_s,   s = 1,...,n_exp
@@ -90,14 +90,15 @@ def generate_nl_game(
 
         J_i(x) = 0.5 x^T Q_i x + c_i^T x_i + P(x)
 
-    w.r.t. x_i given x_-i, where Q_i is symmetric positive semidefinite and c_i is a linear
-    term. Q_i and the shared linear constraints/box constraints are built exactly as in
-    lq/generate_random.py, by calling that function first. On top of that game, this function
-    optionally adds a convex nonlinear potential term P(x) to each agent's cost, and the
-    nonlinear convex shared inequality constraints
+    w.r.t. x_i given x_-i, where Q_i is symmetric, its block associated with x_i is positive
+    semidefinite (also for mu < 0, see generate_random()), c_i is a linear term, and the
+    convex potential P(x) is present only if nonlinear_cost=True (P = 0 otherwise). Q_i and
+    the shared linear constraints/box constraints are built as in lq/generate_random.py, by
+    calling that function first. On top of that game, this function adds the nonlinear convex
+    shared inequality constraints
 
-        log(sum_{k=1}^N exp(a_exp_s[k,:] . x + b_exp_s[k])) <= c_exp_s,   s = 1,...,n_exp
-        x^T Q_quad_s x + a_quad_s^T x <= c_quad_s,                        s = 1,...,n_quad
+        log(sum_{k=1}^{n_exp_terms[s]} exp(a_exp_s[k,:] . x + b_exp_s[k])) <= c_exp_s,   s = 1,...,n_exp
+        x^T Q_quad_s x + a_quad_s^T x <= c_quad_s,                                      s = 1,...,n_quad
 
     with Q_quad_s symmetric positive semidefinite, for a total of m_nl = n_exp + n_quad
     nonlinear shared inequality constraints, of which m_nl_act are constructed to be active
@@ -134,10 +135,14 @@ def generate_nl_game(
         Number of active nonlinear inequality constraints at x_star, out of
         m_nl = n_exp + n_quad. Which of the m_nl constraints are active is chosen at random.
     seed : int or None
-        Random seed.
+        Random seed. Two independent child seeds are spawned from it, one for generate_random()
+        and one for the nonlinear part, so the LQ part differs from generate_random(seed=seed)
+        but does not depend on the nonlinear options (n_exp, n_quad, nonlinear_cost, ...).
     mu : float
-        Desired lower bound on min eigenvalue of 0.5*(G+G.T), i.e., the monotonicity constant of the
-        pseudogradient (see generate_random()).
+        Min eigenvalue of 0.5*(G+G.T), i.e., the monotonicity constant of the linear part G x of
+        the pseudogradient (see generate_random()). The potential P, if present, adds a PSD term
+        to the pseudogradient Jacobian. If mu < 0, G x is not monotone, but each cost is still
+        convex in the player's own variables.
     inactive_slack_min, inactive_slack_max : float
         Range for strictly positive slacks of inactive shared linear inequality constraints
         (see generate_random()).
@@ -156,14 +161,17 @@ def generate_nl_game(
         Range for strictly positive multipliers of active nonlinear shared inequality
         constraints.
     a_exp_scale : float
-        Scale of the random matrices a_exp_s defining the exponential constraints.
+        Scale of the random matrices a_exp_s defining the exponential constraints (entries are
+        standard normal times a_exp_scale/sqrt(nvar)).
     b_exp_scale : float
         Scale of the random bias vectors b_exp_s defining the exponential constraints.
     Q_quad_scale : float
-        Scale of the random matrices used to build the PSD matrices Q_quad_s defining the
-        quadratic-form constraints.
+        Scale of the random matrices M_s used to build the PSD matrices Q_quad_s = M_s^T M_s
+        defining the quadratic-form constraints (entries of M_s are standard normal times
+        Q_quad_scale/sqrt(nvar)).
     a_quad_scale : float
-        Scale of the random vectors a_quad_s defining the quadratic-form constraints.
+        Scale of the random vectors a_quad_s defining the quadratic-form constraints (entries
+        are standard normal times a_quad_scale/sqrt(nvar)).
     nonlinear_cost : bool
         If True, add the shared, non-quadratic convex potential term
         P(x) = log(sum_{k=1}^{n_pot_terms} exp(a_pot_exp[k,:] . x + b_pot_exp[k])) identically
@@ -174,8 +182,8 @@ def generate_nl_game(
         nonlinear_cost=True); determines the shape of a_pot_exp (n_pot_terms, nvar) and
         b_pot_exp (n_pot_terms,). Must be positive.
     a_pot_scale : float
-        Scale of the random matrix a_pot_exp defining the shared potential term (only used
-        when nonlinear_cost=True).
+        Scale of the random matrix a_pot_exp defining the shared potential term (entries are
+        standard normal times a_pot_scale/sqrt(nvar); only used when nonlinear_cost=True).
     b_pot_scale : float
         Scale of the random bias vector b_pot_exp defining the shared potential term (only
         used when nonlinear_cost=True).
