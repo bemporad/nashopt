@@ -237,8 +237,13 @@ def gpan(gnep, A=None, b=None, x0=None, tol=1e-6, max_iter=100,
         g, if any) are JAX functions. Must have no equality constraints
         (gnep.neq == 0 and gnep.nh == 0); S is defined by gnep's shared
         inequality g (gnep.ng > 0) XOR the explicit A, b below, together
-        with any finite box bounds gnep.lb/gnep.ub. Always used for nvar,
-        N, i1/i2, and constraint extraction, even when cost_fns is given.
+        with any finite box bounds gnep.lb/gnep.ub. The shared inequality g
+        is linearized once at x = 0, i.e., replaced by g(0) + dg(0) x <= 0,
+        and S is the resulting polyhedron: linear inequalities are therefore
+        represented exactly, while nonlinear ones are only approximated by
+        their linearization at the origin (no error is raised), so the
+        returned x may violate g(x) <= 0. Always used for nvar, N, i1/i2,
+        and constraint extraction, even when cost_fns is given.
     cost_fns, data, shape_key : optional
         Alternative to gnep.f/gnep.df for computing F and JF, which lets many
         instances of the same problem shape share one JIT-compiled F, JF.
@@ -251,7 +256,7 @@ def gpan(gnep, A=None, b=None, x0=None, tol=1e-6, max_iter=100,
         Must be given together, or none at all (default: use gnep.f/gnep.df).
     A, b : ndarray, optional
         Shared inequality A x <= b defining (part of) S. Must be left None
-        when gnep.ng > 0 (extracted instead from gnep.g/gnep.dg, which must
+        when gnep.ng > 0 (extracted instead from gnep.g/gnep.dg, which should
         be affine); default: no shared inequality beyond box bounds, if any.
     x0 : ndarray (nvar,), optional
         Initial guess, projected onto S before the first iteration.
