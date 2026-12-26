@@ -15,6 +15,76 @@ import time
 from .._common.report import eval_residual
 from .gnep_base import GNEP
 
+def _least_squares(fun, z0, jac, lb, ub, **kwargs):
+    """ Call SciPy's least_squares after projecting z0 onto [lb, ub] and removing the variables fixed by lb = ub, as least_squares requires a feasible starting point and lb < ub."""
+    lb, ub = np.asarray(lb), np.asarray(ub)
+    z = np.clip(np.asarray(z0), lb, ub)
+    free = lb < ub
+
+    def full(v):
+        y = z.copy()
+        y[free] = v
+        return y
+
+    solution = least_squares(lambda v: np.asarray(fun(full(v))), z[free],
+                             jac=lambda v: np.asarray(jac(full(v)))[:, free],
+                             bounds=(lb[free], ub[free]), **kwargs)
+    solution.x = full(solution.x)
+    return solution
+
+def _min_norm_gauss_newton(fun, jac, z0, lb, ub, tol, maxiter, rcond_min=1.e-8, rcond_max=1.e-4):
+    """ Solve fun(z) = 0, lb <= z <= ub, by Gauss-Newton steps of minimum norm with backtracking.
+
+    Singular values of the Jacobian smaller than rcond times the largest one are treated as zero. Hence, if the solution
+    set is not a singleton, the iterates do not drift along it and converge to a solution close to z0. Far from the
+    solution set, the singular values that vanish on it are only approximately zero. Therefore, rcond is set equal to the
+    norm of the residual, within [rcond_min, rcond_max], and to rcond_min if no further progress is made.
+
+    Returns the last iterate z, the residual fun(z), and the number of evaluations of fun.
+    """
+    lb, ub = np.asarray(lb), np.asarray(ub)
+    z = np.clip(np.asarray(z0), lb, ub)
+    res = np.asarray(fun(z))
+    nfev = 1
+    while nfev < maxiter:
+        norm_res = np.linalg.norm(res)
+        dR = np.asarray(jac(z))
+        if norm_res == 0. or not (np.isfinite(norm_res) and np.all(np.isfinite(dR))):
+            break
+
+        rcond = min(max(norm_res, rcond_min), rcond_max)
+
+        # Gauss-Newton step, excluding the variables that would leave their active bounds
+        free = lb < ub
+        while True:
+            d = np.zeros(len(z))
+            d[free] = np.linalg.lstsq(dR[:, free], -res, rcond=rcond)[0]
+            blocked = ((z <= lb) & (d < 0.)) | ((z >= ub) & (d > 0.))
+            if not np.any(blocked):
+                break
+            free &= ~blocked
+
+        # Backtracking on the norm of the residual
+        t = 1.
+        improved = False
+        while nfev < maxiter and t > 1.e-10:
+            z_new = np.clip(z+t*d, lb, ub)
+            res_new = np.asarray(fun(z_new))
+            nfev += 1
+            if np.linalg.norm(res_new) < (1.-1.e-4*t)*norm_res:
+                improved = True
+                break
+            t *= 0.5
+        stop = True
+        if improved:
+            stop = np.linalg.norm(z_new-z) <= tol*(tol+np.linalg.norm(z))
+            z, res = z_new, res_new
+        if stop:
+            if rcond <= rcond_min:
+                break
+            rcond_max = rcond_min  # retry without neglecting small singular values
+    return z, res, nfev
+
 class ParametricGNEP(GNEP):
     def __init__(self, *args, **kwargs):
         """
@@ -55,8 +125,9 @@ class ParametricGNEP(GNEP):
             Number of shared inequality constraints. Required if h is provided.
         variational : bool, optional
             If True, solve for a variational GNE by imposing equal Lagrange multipliers.
-        npar: int, optional
-            Number of game parameters p.
+        npar: int
+            Number of game parameters p. Use npar=0 for games without parameters, for example to select
+            the best GNE according to a design objective J(x,p), in which case p is an empty vector.
         Seq : array-like, optional
             Parameter dependence matrix for equality constraints. If None, no parameter dependence is applied on equality constraints.
 
@@ -115,13 +186,14 @@ class ParametricGNEP(GNEP):
             If provided, add the regularization term alpha2*||x||_2^2
             When alpha2>0 and J is None, a GNE solution is computed nonlinear least squares.
         maxiter : int, optional
-            Maximum number of solver iterations.
+            Maximum number of solver iterations and function evaluations.
         tol : float, optional
             Optimization tolerance.
         gne_warm_start : bool, optional
             If True, warm-start the optimization by computing a GNE.
         refine_gne : bool, optional
-            If True, try refining the solution to get a GNE after solving the problem for the optimal parameter p found. Mainly useful when J is provided or regularization is used. 
+            If True, try refining the solution to get a GNE after solving the problem for the optimal parameter p found. Mainly useful when J is provided or regularization is used.
+            The refinement looks for a GNE close to the solution found, as other GNEs may have a worse value of J.
         verbose : bool, optional
             If True, print optimization statistics.
             
@@ -139,7 +211,16 @@ class ParametricGNEP(GNEP):
                 List of Lagrange multipliers for each agent at the GNE solution (if constraints are present).
             J : float
                 Optimal value of the design objective J at (x*(p*), p*).
-            stats : Statistics about the optimization result.
+            stats : Statistics about the optimization result, with fields:
+                solver : solver used ("L-BFGS" or "TRF")
+                success : True if the solver converged
+                status : termination status returned by SciPy's L-BFGS-B or least_squares
+                max_evals_reached : True if the solver stopped because of the limit maxiter
+                kkt_evals : total number of function evaluations
+                elapsed_time : CPU time (s)
+                refined : True if the solution returned was obtained by refinement (refine_gne=True)
+            The fields success, status, and max_evals_reached do not refer to the warm-start and refinement
+            steps, whose outcome can be assessed from the KKT residual.
         """
         t0 = time.perf_counter()
 
@@ -162,13 +243,15 @@ class ParametricGNEP(GNEP):
         z0 = jnp.hstack((x0, lam0, p0)) if not L1_regularized else jnp.hstack(
             (jnp.maximum(x0, 0.), jnp.maximum(-x0, 0.), lam0, p0))
 
-        nvars = self.nvar*(1+L1_regularized) + self.npar + self.nlam_sum
+        i_lam = self.nvar*(1+L1_regularized)  # position of lam in z
+        i_p = i_lam + self.nlam_sum  # position of p in z
+        nvars = i_p + self.npar
         lb = -np.inf*np.ones(nvars)
         ub = np.inf*np.ones(nvars)
         if pmin is not None:
-            lb[-self.npar:] = pmin
+            lb[i_p:] = pmin
         if pmax is not None:
-            ub[-self.npar:] = pmax
+            ub[i_p:] = pmax
         if not L1_regularized:
             lb[:self.nvar] = self.lb
             ub[:self.nvar] = self.ub
@@ -184,9 +267,15 @@ class ParametricGNEP(GNEP):
         if gne_warm_start:
             # Compute a GNE for initial guess
             dR_fun = jax.jit(jax.jacobian(self.kkt_residual))
-            solution = least_squares(self.kkt_residual, z0, jac=dR_fun, method="trf",
-                                     verbose=0, ftol=tol, xtol=tol, gtol=tol, max_nfev=maxiter, bounds=(lb, ub))
+            # The KKT residual is a function of (x, lam, p), also when L1-regularization is used
+            lbw = np.concatenate((self.lb, lb[i_lam:]))
+            ubw = np.concatenate((self.ub, ub[i_lam:]))
+            solution = _least_squares(self.kkt_residual, jnp.hstack((x0, lam0, p0)), dR_fun, lbw, ubw, method="trf",
+                                      verbose=0, ftol=tol, xtol=tol, gtol=tol, max_nfev=maxiter)
             z0 = solution.x
+            if L1_regularized:
+                x0 = z0[:self.nvar]
+                z0 = np.hstack((np.maximum(x0, 0.), np.maximum(-x0, 0.), z0[self.nvar:]))
             stats.kkt_evals += solution.nfev
 
         # also include the case of no J and pure L1-regularization, since alpha2 = 0 cannot be handled by least_squares
@@ -199,7 +288,7 @@ class ParametricGNEP(GNEP):
                 @jax.jit
                 def obj(z):
                     x = z[:self.nvar]
-                    p = z[-self.npar:]
+                    p = z[i_p:]
                     return J(x, p) + 0.5*rho * jnp.sum(self.kkt_residual(z)**2) + alpha2*jnp.sum(x**2)
 
                 solver = ScipyBoundedMinimize(
@@ -213,8 +302,9 @@ class ParametricGNEP(GNEP):
                 def obj(z):
                     xp = z[:self.nvar]
                     xm = z[self.nvar:2*self.nvar]
-                    p = z[-self.npar:]
-                    return J(xp-xm, p) + alpha1 * jnp.sum(xp+xm) + alpha2 * (jnp.sum(xp**2+xm**2))
+                    p = z[i_p:]
+                    zx = jnp.concatenate((xp-xm, z[2*self.nvar:]))
+                    return J(xp-xm, p) + 0.5*rho * jnp.sum(self.kkt_residual(zx)**2) + alpha1 * jnp.sum(xp+xm) + alpha2 * (jnp.sum(xp**2+xm**2))
 
                 solver = ScipyBoundedMinimize(
                     fun=obj, tol=tol, method="L-BFGS-B", maxiter=maxiter, options=options)
@@ -223,6 +313,9 @@ class ParametricGNEP(GNEP):
                 R = self.kkt_residual(jnp.concatenate((x, z[2*self.nvar:])))
 
             stats.kkt_evals += state.num_fun_eval
+            stats.success = bool(state.success)
+            stats.status = int(state.status)
+            stats.max_evals_reached = stats.status == 1  # L-BFGS-B: limit on iterations or function evaluations
 
         else:
             # No design objective, just solve for a GNE with possible regularization
@@ -236,7 +329,7 @@ class ParametricGNEP(GNEP):
                 else:
                     @jax.jit
                     def R_obj(z):
-                        return jnp.concatenate((srho*self.kkt_residual(z), alpha3*x))
+                        return jnp.concatenate((srho*self.kkt_residual(z), alpha3*z[:self.nvar]))
             else:
                 # The case (L1_regularized and alpha2==0.0) was already handled above, so here alpha2>0 --> alpha3>0
                 alpha4 = alpha1/alpha3
@@ -256,8 +349,8 @@ class ParametricGNEP(GNEP):
 
             # Solve the KKT residual minimization via SciPy least_squares
             dR_obj = jax.jit(jax.jacobian(R_obj))
-            solution = least_squares(R_obj, z0, jac=dR_obj, method="trf", verbose=0,
-                                     ftol=tol, xtol=tol, gtol=tol, max_nfev=maxiter, bounds=(lb, ub))
+            solution = _least_squares(R_obj, z0, dR_obj, lb, ub, method="trf", verbose=0,
+                                      ftol=tol, xtol=tol, gtol=tol, max_nfev=maxiter)
             z = solution.x
             if not L1_regularized:
                 x = z[:self.nvar]
@@ -270,39 +363,72 @@ class ParametricGNEP(GNEP):
 
             # This actually returns the number of function evaluations, not solver iterations
             stats.kkt_evals += solution.nfev
+            stats.success = bool(solution.success)
+            stats.status = int(solution.status)
+            stats.max_evals_reached = stats.status == 0  # least_squares: limit on function evaluations
+
+        if verbose and stats.max_evals_reached:
+            print(
+                f"\033[1;33mWarning: {stats.solver} stopped at the maximum number of iterations or function evaluations (maxiter = {maxiter}), the solution may not be optimal.\033[0m")
 
         x = np.asarray(x)
         R = np.asarray(R)
-        p = np.asarray(z[-self.npar:])
+        p = np.asarray(z[i_p:])
 
+        stats.refined = False
         if refine_gne:
-            if verbose and (not L1_regularized and not is_J):
+            if not is_J and not L1_regularized and not L2_regularized:
                 # No need to refine
-                print(
-                    "\033[1;33mWarning: refine_gne=True has no effect when no design objective and regularization are used. Skipping refinement.\033[0m")
+                if verbose:
+                    print(
+                        "\033[1;33mWarning: refine_gne=True has no effect when no design objective and regularization are used. Skipping refinement.\033[0m")
             else:
                 def kkt_residual_refine(z, p):
                     zx = jnp.concatenate((z, p))
                     return self.kkt_residual(zx)
                 Rx = partial(jax.jit(kkt_residual_refine), p=p)
                 dRx = jax.jit(jax.jacobian(Rx))
-                lam0 = z[self.nvar+self.nvar*L1_regularized: -self.npar]
+                lam0 = z[i_lam:i_p]
                 z0 = jnp.hstack((x, lam0))
                 lbz = jnp.concatenate((self.lb, -np.inf*np.ones(len(lam0))))
                 ubz = jnp.concatenate((self.ub,  np.inf*np.ones(len(lam0))))
-                solution = least_squares(Rx, z0, jac=dRx, method="trf", verbose=0,
-                                         ftol=tol, xtol=tol, gtol=tol, max_nfev=maxiter, bounds=(lbz, ubz))
-                z = solution.x
-                x = z[:self.nvar]
-                z = jnp.hstack((z, p))
-                R = np.asarray(self.kkt_residual(z))
-                stats.kkt_evals += solution.nfev
+
+                def total_cost(x):
+                    return float(J(x, p)) + alpha1*np.sum(np.abs(x)) + alpha2*np.sum(x**2)
+
+                # If the point found is already an equilibrium up to the tolerance below, moving to another
+                # equilibrium with a worse cost is not accepted
+                cost0 = total_cost(x)
+                norm_R0 = np.linalg.norm(R)
+
+                def acceptable(z):
+                    return norm_R0 > 1.e-6 or total_cost(z[:self.nvar]) <= cost0 + 1.e-4*(1.+abs(cost0))
+
+                z_ref, R_ref, nfev = _min_norm_gauss_newton(
+                    Rx, dRx, z0, lbz, ubz, tol, maxiter)
+                stats.kkt_evals += nfev
+                if np.linalg.norm(R_ref) < norm_R0 and acceptable(z_ref):
+                    z, R = np.hstack((z_ref, p)), R_ref
+                    stats.refined = True
+
+                if not np.linalg.norm(R) <= max(tol, 1.e-8):
+                    # Gauss-Newton steps were not enough, try the trust-region method
+                    solution = _least_squares(Rx, z_ref, dRx, lbz, ubz, method="trf", verbose=0,
+                                              ftol=tol, xtol=tol, gtol=tol, max_nfev=maxiter)
+                    stats.kkt_evals += solution.nfev
+                    if np.linalg.norm(solution.fun) < np.linalg.norm(R) and acceptable(solution.x):
+                        z, R = np.hstack((solution.x, p)), np.asarray(solution.fun)
+                        stats.refined = True
+
+                if stats.refined:
+                    x = z[:self.nvar]
 
         t0 = time.perf_counter() - t0
         J_opt = J(x, p) if is_J else 0.0
         lam = []
         if self.has_constraints:
-            lam_star = z[self.nvar+self.nvar*L1_regularized:]
+            # z = (..., lam, p), both before and after refinement
+            lam_star = z[len(z)-self.npar-self.nlam_sum:len(z)-self.npar]
             for i in range(self.N):
                 lam.append(np.asarray(lam_star[self.ii_lam[i]]))
 

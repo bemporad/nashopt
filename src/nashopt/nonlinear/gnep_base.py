@@ -53,10 +53,9 @@ class GNEP():
         variational : bool, optional
             If True, solve for a variational GNE by imposing equal Lagrange multipliers.
         parametric : bool, optional
-            If True, f/g/h take an extra parameter vector p and npar must be a positive
-            integer. Internal flag set by ParametricGNEP; not meant to be passed directly.
+            If True, f/g/h take an extra parameter vector p with npar entries. Internal flag set by ParametricGNEP; not meant to be passed directly.
         npar : int, optional
-            Number of game parameters p. Required (must be > 0) if parametric=True.
+            Number of game parameters p (npar >= 0), only used if parametric=True. If npar=0, p is an empty vector.
 
         (C) 2025 Alberto Bemporad
         """
@@ -217,9 +216,9 @@ class GNEP():
         self.parametric = parametric
         if parametric:
             npar = int(npar)
-            if npar <= 0:
+            if npar < 0:
                 raise ValueError(
-                    "npar (number of parameters) must be a positive integer when parametric=True.")
+                    "npar (number of parameters) must be a nonnegative integer when parametric=True.")
             self.npar = npar
         else:
             self.npar = 0
@@ -229,7 +228,7 @@ class GNEP():
         x = z[:self.nvar]
         isparam = self.parametric
         if isparam:
-            p = z[-self.npar:]
+            p = z[self.nvar+self.nlam_sum:]  # empty if npar=0
 
         res = []
 
@@ -279,8 +278,8 @@ class GNEP():
                 lam = z[self.nvar:]
         else:
             if self.has_constraints:
-                lam = z[self.nvar:-self.npar]
-            p = z[-self.npar:]
+                lam = z[self.nvar:self.nvar+self.nlam_sum]
+            p = z[self.nvar+self.nlam_sum:]  # empty if npar=0
 
         ng = self.ng
         nh = self.nh
@@ -297,7 +296,7 @@ class GNEP():
 
         if is_bounded[i]:
             zero = jnp.zeros(self.sizes[i])
-        if is_bounded[i] or ng > 0 or neq > 0:  # we have inequality constraints
+        if is_bounded[i] or ng > 0 or neq > 0 or nh > 0:  # we have constraints
             nlam_i = self.nlam[i]
             lam_i = lam[self.ii_lam[i]]
 
@@ -341,8 +340,11 @@ class GNEP():
             # complementary slackness
             # Use Fischer–Burmeister NCP function: min phi(a,b) = sqrt(a^2 + b^2) - (a + b)
             # where here a = lam_i>=0 and b = -gix>=0
-            res.append(jnp.sqrt(lam_i[:nlam_i-neq-nh] **
-                       2 + gix**2) - lam_i[:nlam_i-neq-nh] + gix)
+            # The derivative of the square root at (0,0) is set to zero (rather than NaN), which gives
+            # an element of the generalized Jacobian
+            r2 = lam_i[:nlam_i-neq-nh]**2 + gix**2
+            r = jnp.where(r2 > 0., jnp.sqrt(jnp.where(r2 > 0., r2, 1.)), 0.)
+            res.append(r - lam_i[:nlam_i-neq-nh] + gix)
             # res.append(jnp.minimum(lam_i[:nlam_i-neq-nh], -gix))
             # res.append(lam_i[:nlam_i-neq-nh]*gix)
 

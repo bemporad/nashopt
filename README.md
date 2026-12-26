@@ -334,6 +334,10 @@ sol = pgnep.solve(J, pmin, pmax)
 where now the functions listed in `f`, `g`, `h`, and `J` take $x$ and $p$ as input arguments,
 and `pmin`, `pmax` define the admissible range of the parameter-vector $p$ (infinite bounds are allowed).
 
+For games without parameters, set `npar=0` and call `pgnep.solve(J)` to select the best equilibrium according to $J$. The functions must still accept $p$ as an input argument, which is an empty vector.
+
+If the solver stops at the limit `maxiter` on iterations or function evaluations, a warning is printed and `sol.stats.max_evals_reached` is set to `True`. In this case, consider increasing `maxiter`.
+
 Regularization terms
 
 $$
@@ -346,7 +350,7 @@ where $\alpha_1,\alpha_2\geq 0$ can be added on the cost function $J$ as follows
 sol = pgnep.solve(J, pmin, pmax, alpha1=alpha1, alpha2=alpha2)
 ```
 
-You can specify two further flags: `gne_warm_start`, to warm-start the optimization by computing first a GNE, and `refine_gne`, to try getting a GNE after solving the problem by refining the solution $x$ for the optimal parameter $p$ found.
+You can specify two further flags: `gne_warm_start`, to warm-start the optimization by computing first a GNE, and `refine_gne`, to try getting a GNE after solving the problem by refining the solution $x$ for the optimal parameter $p$ found. The refinement looks for an equilibrium close to the solution found, as other equilibria may have a worse value of $J$.
 
 ## Linear-Quadratic Games
 When the agents' cost functions are quadratic and convex with respect to $x_i$ and all the constraints are linear, i.e.,
