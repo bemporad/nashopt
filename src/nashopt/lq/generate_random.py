@@ -281,7 +281,7 @@ def generate_random(
     c_agents = []
     for i in range(N):
         si, ei = offsets[i], offsets[i + 1]
-        ci = np.random.standard_normal(nvar)
+        ci = rng.standard_normal(nvar)
         ci[si:ei] = c[si:ei]
         c_agents.append(ci)
 
