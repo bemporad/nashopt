@@ -8,11 +8,13 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 from jaxopt import ScipyBoundedMinimize
-from scipy.optimize import least_squares
+from scipy.optimize import least_squares, lsq_linear
 from types import SimpleNamespace
 from functools import partial
 import time
+from .._common.optional_deps import get_gurobi, get_highspy
 from .._common.report import eval_residual
+from ..lq.gnep_lq import GNEP_LQ
 from .gnep_base import GNEP
 
 def _least_squares(fun, z0, jac, lb, ub, **kwargs):
@@ -85,6 +87,116 @@ def _min_norm_gauss_newton(fun, jac, z0, lb, ub, tol, maxiter, rcond_min=1.e-8, 
             rcond_max = rcond_min  # retry without neglecting small singular values
     return z, res, nfev
 
+def _solve_convex_miqp(game, H, g, alpha1, M, solver, z0, mip_gap=1.e-7, max_cuts=300):
+    """ Select the GNE x and the parameters p of a linear-quadratic game that minimize a strictly convex function:
+
+        min_{x,p} 0.5 z'Hz + g'z + alpha1*||x||_1,  z = [x;p]
+        s.t. x is a GNE of the linear-quadratic game for parameters p
+
+    where game is the dictionary of the input arguments of GNEP_LQ that define the game.
+
+    The problem is a mixed-integer quadratic program (MIQP), solved directly by Gurobi. As HiGHS does not support MIQP,
+    in this case the quadratic function is replaced by the maximum of its tangent planes, and a sequence of MILPs is
+    solved. A tangent plane is added at the solution of each MILP and at the one of the convex QP obtained by fixing the
+    binary variables of the MILP, until the gap between the resulting upper and lower bounds is closed. The first ones
+    are the tangent planes at the unconstrained minimizer and at the guess z0 of the solution.
+
+    Returns z, or None if no solution is found.
+    """
+    nz = len(g)
+    nx = sum(game["dim"])
+    npar = nz-nx
+
+    # alpha1*||x||_1 = sum of the convex PWA functions max(alpha1*x_j, -alpha1*x_j)
+    D, E, h = [], [], []
+    if alpha1 > 0.:
+        for j in range(nx):
+            Dj = np.zeros((2, nx))
+            Dj[:, j] = [alpha1, -alpha1]
+            D.append(Dj)
+            E.append(np.zeros((2, npar)))
+            h.append(np.zeros(2))
+
+    if solver == "gurobi":
+        pwa = dict(D_pwa=D, E_pwa=E, h_pwa=h) if D else {}
+        sol = GNEP_LQ(**game, **pwa, Q_J=H, c_J=g, M=M, solver="gurobi").solve(solver_options={"mip_gap": mip_gap})
+        return None if sol is None else (np.hstack((sol.x, sol.p)) if npar > 0 else sol.x)
+
+    highspy = get_highspy()
+
+    def cost(z):
+        return 0.5*z@H@z + g@z + alpha1*np.sum(np.abs(z[:nx]))
+
+    def tangent(z):
+        # 0.5 y'Hy + g'y >= slope'y + offset, with equality at y = z
+        slope = H@z + g
+        slope[np.abs(slope) <= 1.e-9] = 0.
+        return slope, -0.5*z@H@z
+
+    slopes, offsets = zip(*[tangent(z) for z in (-np.linalg.solve(H, g), z0)])
+    D.append(np.array(slopes)[:, :nx])
+    E.append(np.array(slopes)[:, nx:])
+    h.append(np.array(offsets))
+    lq = GNEP_LQ(**game, D_pwa=D, E_pwa=E, h_pwa=h, M=M, solver="highs")
+    milp = lq.mip.model
+    for option in ("mip_feasibility_tolerance", "primal_feasibility_tolerance"):
+        milp.setOptionValue(option, 1.e-9)
+    i_eps = int(lq.mip.idx_eps(len(D)-1))  # epigraph variable of the quadratic function
+    i_L1 = [int(lq.mip.idx_eps(j)) for j in range(len(D)-1)]
+
+    def qp_fixed_binaries(columns):
+        # Minimize the cost for the combination of active constraints given by the binary variables
+        lp = milp.getLp()
+        binaries = [j for j, v in enumerate(lp.integrality_) if v == highspy.HighsVarType.kInteger]
+        lower, upper = np.array(lp.col_lower_), np.array(lp.col_upper_)
+        lower[binaries] = upper[binaries] = np.round(columns[binaries])
+        linear = np.zeros(lp.num_col_)
+        linear[:nz] = g
+        linear[i_L1] = 1.
+        lp.col_lower_, lp.col_upper_, lp.integrality_, lp.col_cost_ = lower, upper, [], linear
+        start, index, value = [0], [], []
+        for j in range(lp.num_col_):  # lower triangular part of the Hessian matrix, by columns
+            for i in range(j, nz):
+                if H[i, j] != 0.:
+                    index.append(i)
+                    value.append(H[i, j])
+            start.append(len(index))
+        hessian = highspy.HighsHessian()
+        hessian.dim_, hessian.format_ = lp.num_col_, highspy.HessianFormat.kTriangular
+        hessian.start_, hessian.index_ = np.array(start, np.int32), np.array(index, np.int32)
+        hessian.value_ = np.array(value, float)
+        qp = highspy.Highs()
+        qp.setOptionValue("output_flag", False)
+        qp.setOptionValue("time_limit", 10.)
+        qp.passModel(lp)
+        qp.passHessian(hessian)
+        qp.run()
+        if qp.getModelStatus() != highspy.HighsModelStatus.kOptimal:
+            return None
+        return np.array(qp.getSolution().col_value)[:nz]
+
+    z_best, upper_bound, lower_bound = None, np.inf, -np.inf
+    for _ in range(max_cuts):
+        if lq.solve(solver_options={"mip_gap": 0.1*mip_gap}) is None:
+            break
+        lower_bound = max(lower_bound, milp.getInfo().mip_dual_bound)
+        columns = np.array(milp.getSolution().col_value)
+        candidates = [columns[:nz]]
+        z_qp = qp_fixed_binaries(columns)
+        if z_qp is not None:
+            candidates.append(z_qp)
+        for z in candidates:
+            if cost(z) < upper_bound:
+                z_best, upper_bound = z, cost(z)
+        if upper_bound - lower_bound <= mip_gap*(1.+abs(upper_bound)):
+            break
+        for z in candidates:
+            slope, offset = tangent(z)
+            nonzero = np.flatnonzero(slope)
+            milp.addRow(-highspy.kHighsInf, -offset, len(nonzero)+1, np.hstack((nonzero, i_eps)).astype(np.int32),
+                        np.hstack((slope[nonzero], -1.)))
+    return z_best
+
 class ParametricGNEP(GNEP):
     def __init__(self, *args, **kwargs):
         """
@@ -156,7 +268,7 @@ class ParametricGNEP(GNEP):
             self.Seq = jnp.zeros(
                 (self.Aeq.shape[0], self.npar)) if self.Aeq is not None else None
 
-    def solve(self, J=None, pmin=None, pmax=None, p0=None, x0=None, rho=1e5, alpha1=0., alpha2=0., maxiter=200, tol=1e-10, gne_warm_start=False, refine_gne=False, verbose=True):
+    def solve(self, J=None, pmin=None, pmax=None, p0=None, x0=None, rho=1e5, alpha1=0., alpha2=0., maxiter=200, tol=1e-10, gne_warm_start=False, refine_gne=False, verbose=True, solver="nlp", miqp_solver="gurobi", M=1e4):
         """
         Design game-parameter vector p for the GNEP by solving:
 
@@ -165,6 +277,31 @@ class ParametricGNEP(GNEP):
                  pmin <= p <= pmax
 
         where x*(p) is a GNE for parameters p.
+
+        Two solution methods are available, selected by the input argument "solver":
+
+        - "nlp" (default): the KKT residual of the game is penalized in the objective function, and the resulting
+          box-constrained nonlinear program is solved by L-BFGS-B. If J is None and alpha1 = 0, or alpha2 > 0, a
+          nonlinear least-squares problem is solved instead.
+
+        - "seq_miqp": sequential mixed-integer quadratic programming. At each iteration, the gradients of the agents'
+          Lagrangian functions and the shared constraints are linearized at the current (x,p), and J is approximated by a
+          convex quadratic function. The best GNE of the resulting linear-quadratic game is computed by MIQP, in which
+          the complementarity conditions are modeled by binary variables and big-M constraints. A proximal term keeps
+          the solution close to the current (x,p). As the complementarity conditions are not relaxed, each iteration
+          can change the combination of active constraints. This is the approach of [1, Section 5], also called sequential
+          quadratic programming with complementarity constraints [2]. Differently from [1], the Hessian matrix of J is
+          projected onto the cone of positive semidefinite matrices and used in place of the one of the Lagrangian
+          function, and the global solution of each subproblem is computed, rather than a stationary point.
+
+        Both methods converge to local solutions in general. To look for a better one, call solve() from different
+        initial guesses x0, p0 and keep the best solution found. With "seq_miqp", each f[i] must be convex with respect
+        to x_i for the solution to be a GNE, as the KKT conditions are otherwise only necessary.
+
+        [1] S. Scholtes, "Nonconvex structures in nonlinear programming," Operations Research, vol. 52, no. 3,
+            pp. 368-383, 2004.
+        [2] A. Nurkanovic, "Local convergence results for sequential quadratic programming with complementarity
+            constraints," arXiv:2604.18192, 2026.
 
         Parameters:
         -----------
@@ -179,16 +316,17 @@ class ParametricGNEP(GNEP):
         x0 : array-like or None
             Initial guess for the GNE solution x.
         rho : float, optional
-            Penalty parameter for KKT violation in best-response.
+            Penalty parameter for KKT violation in best-response. Not used by "seq_miqp".
         alpha1 : float or None, optional
             If provided, add the regularization term alpha1*||x||_1
         alpha2 : float or None, optional
             If provided, add the regularization term alpha2*||x||_2^2
             When alpha2>0 and J is None, a GNE solution is computed nonlinear least squares.
         maxiter : int, optional
-            Maximum number of solver iterations and function evaluations.
+            Maximum number of solver iterations and function evaluations. For "seq_miqp", maximum number of MIQPs.
         tol : float, optional
-            Optimization tolerance.
+            Optimization tolerance. "seq_miqp" stops when (x,p) changes by less than tol in infinity-norm, or by less
+            than 1e-6 without decreasing any further, due to the tolerances of the MIQP solver.
         gne_warm_start : bool, optional
             If True, warm-start the optimization by computing a GNE.
         refine_gne : bool, optional
@@ -196,6 +334,14 @@ class ParametricGNEP(GNEP):
             The refinement looks for a GNE close to the solution found, as other GNEs may have a worse value of J.
         verbose : bool, optional
             If True, print optimization statistics.
+        solver : str, optional
+            Solution method, "nlp" (default) or "seq_miqp" (see above).
+        miqp_solver : str, optional
+            MIQP solver used by "seq_miqp": "gurobi" (default) or "highs". HiGHS is used if Gurobi is not installed. As
+            HiGHS does not support MIQP, each MIQP is solved by a sequence of MILPs and convex QPs, which is slower.
+        M : float, optional
+            Big-M constant used by "seq_miqp", an upper bound on the multipliers and slacks of the linearized constraints
+            g(x,p) <= 0, whose rows are scaled to have unit norm, and lb <= x <= ub.
             
         Returns:
         --------
@@ -212,17 +358,22 @@ class ParametricGNEP(GNEP):
             J : float
                 Optimal value of the design objective J at (x*(p*), p*).
             stats : Statistics about the optimization result, with fields:
-                solver : solver used ("L-BFGS" or "TRF")
+                solver : solver used ("L-BFGS", "TRF", or "SEQ-MIQP")
                 success : True if the solver converged
-                status : termination status returned by SciPy's L-BFGS-B or least_squares
+                status : termination status returned by SciPy's L-BFGS-B or least_squares. For "SEQ-MIQP", 0 = converged,
+                    1 = limit maxiter reached, 2 = no solution of an MIQP found, for example because it is infeasible
                 max_evals_reached : True if the solver stopped because of the limit maxiter
-                kkt_evals : total number of function evaluations
+                kkt_evals : total number of function evaluations. For "SEQ-MIQP", number of linearizations, i.e., of MIQPs
                 elapsed_time : CPU time (s)
                 refined : True if the solution returned was obtained by refinement (refine_gne=True)
             The fields success, status, and max_evals_reached do not refer to the warm-start and refinement
             steps, whose outcome can be assessed from the KKT residual.
         """
         t0 = time.perf_counter()
+
+        if solver not in ("nlp", "seq_miqp"):
+            raise ValueError("solver must be 'nlp' or 'seq_miqp'")
+        is_seq_miqp = solver == "seq_miqp"
 
         is_J = J is not None
         if not is_J:
@@ -278,8 +429,26 @@ class ParametricGNEP(GNEP):
                 z0 = np.hstack((np.maximum(x0, 0.), np.maximum(-x0, 0.), z0[self.nvar:]))
             stats.kkt_evals += solution.nfev
 
+        if is_seq_miqp:
+            stats.solver = "SEQ-MIQP"
+            z0 = np.asarray(z0)
+            x = z0[:self.nvar] if not L1_regularized else z0[:self.nvar]-z0[self.nvar:2*self.nvar]
+            z, stats.status, n_miqp = self._solve_seq_miqp(
+                J, x, z0[i_p:], lb[i_p:], ub[i_p:], alpha1, alpha2, maxiter, tol, miqp_solver, M, verbose)
+            # z = (x, lam, p), also when L1-regularization is used
+            i_lam = self.nvar
+            i_p = i_lam + self.nlam_sum
+            x = z[:self.nvar]
+            R = self.kkt_residual(jnp.asarray(z))
+            stats.kkt_evals += n_miqp
+            stats.success = stats.status == 0
+            stats.max_evals_reached = stats.status == 1
+            if verbose and stats.status == 2:
+                print(
+                    "\033[1;33mWarning: no solution of the MIQP found, the linearized game may not have a GNE or the big-M constant may be too small.\033[0m")
+
         # also include the case of no J and pure L1-regularization, since alpha2 = 0 cannot be handled by least_squares
-        if is_J or (L1_regularized and alpha2 == 0.0):
+        elif is_J or (L1_regularized and alpha2 == 0.0):
             stats.solver = "L-BFGS"
             options = {'iprint': -1, 'maxls': 20, 'gtol': tol, 'eps': tol,
                        'ftol': tol, 'maxfun': maxiter, 'maxcor': 10}
@@ -445,6 +614,190 @@ class ParametricGNEP(GNEP):
         sol.stats = stats
         sol.norm_residual = norm_res
         return sol
+
+    def _multipliers(self, x, grad, A, slack, Aeq, active_tol=1.e-6):
+        """ Least-squares estimate of the Lagrange multipliers at x of all agents, stacked as in the KKT residual, where
+
+            grad  = gradients of the objective functions f_i with respect to x_i, i=1,...,N, stacked
+            A     = Jacobian of the shared inequality constraints with respect to x
+            slack = slacks of the shared inequality constraints
+            Aeq   = Jacobian of the shared equality constraints (first linear, then nonlinear) with respect to x
+
+        The multipliers of the inequality constraints are nonnegative, and zero if the constraint is not active.
+        """
+        ng = self.ng
+        lb, ub = np.asarray(self.lb), np.asarray(self.ub)
+        B = np.zeros((self.nvar, self.nlam_sum))
+        active = np.zeros(self.nlam_sum, dtype=bool)
+        lower = np.zeros(self.nlam_sum)
+        for i in range(self.N):
+            I = np.arange(self.i1[i], self.i2[i])
+            ii = self.ii_lam[i]
+            i_lb, i_ub = I[self.lb_idx[i]], I[self.ub_idx[i]]
+            k1, k2 = ng+len(i_lb), ng+len(i_lb)+len(i_ub)
+            B[np.ix_(I, ii[:ng])] = A[:, I].T
+            B[i_lb, ii[ng:k1]] = -1.
+            B[i_ub, ii[k1:k2]] = 1.
+            B[np.ix_(I, ii[k2:])] = Aeq[:, I].T
+            active[ii] = np.hstack((slack <= active_tol, x[i_lb]-lb[i_lb] <= active_tol,
+                                    ub[i_ub]-x[i_ub] <= active_tol, np.ones(len(ii)-k2, dtype=bool)))
+            lower[ii[k2:]] = -np.inf
+        lam = np.zeros(self.nlam_sum)
+        if np.any(active):
+            lam[active] = lsq_linear(B[:, active], -grad, bounds=(lower[active], np.inf), method="bvls").x
+        return lam
+
+    def _solve_seq_miqp(self, J, x, p, pmin, pmax, alpha1, alpha2, maxiter, tol, miqp_solver, M, verbose):
+        """ Sequential MIQP method, see solve(). Returns z = (x, lam, p), the termination status, and the number of MIQPs."""
+
+        if miqp_solver not in ("gurobi", "highs"):
+            raise ValueError("miqp_solver must be 'gurobi' or 'highs'")
+        if miqp_solver == "gurobi" and get_gurobi() is None:
+            if verbose:
+                print("\033[1;33mWarning: Gurobi not installed, switching to HiGHS solver.\033[0m")
+            miqp_solver = "highs"
+
+        nx, N, ng, nh = self.nvar, self.N, self.ng, self.nh
+        blocks = [np.arange(self.i1[i], self.i2[i]) for i in range(N)]
+        lb, ub = np.asarray(self.lb), np.asarray(self.ub)
+        x = np.clip(np.asarray(x, dtype=float), lb, ub)
+        p = np.clip(np.asarray(p, dtype=float), pmin, pmax)
+        # If all the parameters are fixed, they are not optimization variables
+        npar = self.npar if np.any(pmin < pmax) else 0
+        nz = nx+npar
+
+        # The functions compiled by JAX are stored, as solve() can be called with the same J from different initial guesses
+        if getattr(self, "_seq_miqp_J", None) is not J:
+            def lagrangian(x, p, i, lam_g, lam_h):
+                L = self.f[i](x, p)
+                if ng > 0:
+                    L += lam_g[i]@self.g(x, p)
+                if nh > 0:
+                    L += lam_h[i]@self.h(x, p)
+                return L
+
+            def gradients(x, p, lam_g, lam_h):
+                return jnp.concatenate([jax.grad(lagrangian)(x, p, i, lam_g, lam_h)[blocks[i]] for i in range(N)])
+
+            def cost(z, alpha2):
+                return J(z[:nx], z[nx:]) + alpha2*jnp.sum(z[:nx]**2)
+
+            def constraints(x, p):
+                return (self.g(x, p) if ng > 0 else jnp.zeros(0), self.h(x, p) if nh > 0 else jnp.zeros(0))
+
+            self._seq_miqp_funs = [jax.jit(fun) for fun in (
+                gradients, jax.jacobian(gradients, argnums=(0, 1)), jax.grad(cost), jax.hessian(cost),
+                constraints, jax.jacobian(constraints, argnums=(0, 1)))]
+            self._seq_miqp_J = J
+
+        def evaluate(fun, *args):
+            return jax.tree_util.tree_map(np.asarray, fun(*map(jnp.asarray, args)))
+
+        gradients, dgradients, dcost, d2cost, constraints, dconstraints = self._seq_miqp_funs
+        zeros_g, zeros_h = np.zeros((N, ng)), np.zeros((N, nh))
+        Aeq = np.zeros((0, nx)) if self.Aeq is None else np.asarray(self.Aeq)
+        beq = np.zeros(0) if self.Aeq is None else np.asarray(self.beq)
+        Seq = np.zeros((0, self.npar)) if self.Aeq is None else np.asarray(self.Seq)
+
+        def linearize(x, p):
+            # Shared constraints A x <= b + S p, with rows of unit norm r, and E x = e + T p, linearized at (x,p)
+            gx, hx = evaluate(constraints, x, p)
+            (A, Ap), (H, Hp) = evaluate(dconstraints, x, p)
+            r = np.linalg.norm(np.hstack((A, Ap[:, :npar])), axis=1)
+            r[r == 0.] = 1.
+            if npar > 0:
+                b, S = (A@x+Ap@p-gx)/r, -Ap/r[:, None]
+                e, T = np.hstack((beq, H@x+Hp@p-hx)), np.vstack((Seq, -Hp))
+            else:
+                b, S = (A@x-gx)/r, None
+                e, T = np.hstack((beq+Seq@p, H@x-hx)), None
+            return A/r[:, None], b, S, np.vstack((Aeq, H)), e, T, r
+
+        lam_g, lam_h = zeros_g, zeros_h  # multipliers of the nonlinear constraints, that weigh their curvature
+        prox, previous, best, stalled = 0.5, np.inf, np.inf, 0
+        status = 1
+        n_miqp = 0
+        while n_miqp < maxiter:
+            # Linear-quadratic game
+            grad = evaluate(gradients, x, p, zeros_g, zeros_h)
+            Dx, Dp = evaluate(dgradients, x, p, lam_g, lam_h)
+            affine = grad-Dx@x-(Dp@p if npar > 0 else 0.)
+            Q, c, F = [], [], []
+            for I in blocks:
+                # Only the rows I of Q_i, c_i, F_i enter the KKT conditions of agent i
+                Qi, ci = np.zeros((nx, nx)), np.zeros(nx)
+                Qi[I, :] = Dx[I]
+                Qi[:, I] = Dx[I].T
+                Qi[np.ix_(I, I)] = 0.5*(Dx[np.ix_(I, I)]+Dx[np.ix_(I, I)].T)
+                ci[I] = affine[I]
+                Q.append(Qi)
+                c.append(ci)
+                if npar > 0:
+                    Fi = np.zeros((nx, npar))
+                    Fi[I] = Dp[I]
+                    F.append(Fi)
+            A, b, S, E, e, T, r = linearize(x, p)
+            game = dict(dim=list(self.sizes), Q=Q, c=c, lb=lb.copy(), ub=ub.copy(), variational=self.variational)
+            if ng > 0:
+                game.update(A=A, b=b, S=S)
+            if self.has_eq:
+                game.update(Aeq=E, beq=e, Seq=T)
+            if npar > 0:
+                game.update(F=F, pmin=pmin, pmax=pmax)
+
+            # Convex quadratic approximation of the design objective, scaled, and proximal term
+            z = np.hstack((x, p[:npar]))
+            d = evaluate(dcost, np.hstack((x, p)), alpha2)[:nz]
+            eigenvalues, U = np.linalg.eigh(evaluate(d2cost, np.hstack((x, p)), alpha2)[:nz, :nz])
+            H = (U*np.maximum(eigenvalues, 0.))@U.T
+            scale = np.trace(H)/nz
+            if scale <= 1.e-8*(1.+np.linalg.norm(d)):
+                scale = max(np.linalg.norm(d), alpha1)
+                scale = scale if scale > 0. else 1.
+            z_new = _solve_convex_miqp(game, H/scale+prox*np.eye(nz), (d-H@z)/scale-prox*z, alpha1/scale, M, miqp_solver, z)
+            n_miqp += 1
+            if z_new is None:
+                status = 2
+                break
+
+            if self.has_constraints:
+                x_new = z_new[:nx]
+                shift = Dp@(z_new[nx:]-p) if npar > 0 else 0.
+                slack = b-A@x_new+(S@z_new[nx:] if npar > 0 else 0.)
+                lam = self._multipliers(x_new, grad+Dx@(x_new-x)+shift, A, slack, E)
+                lam_g = np.array([lam[ii[:ng]] for ii in self.ii_lam])/r
+                lam_h = np.array([lam[ii[len(ii)-nh:]] for ii in self.ii_lam])
+
+            # Update (x,p). The proximal term is increased when the iterates do not get closer to each other, and
+            # full steps are replaced by half steps if there is no convergence after 25 iterations
+            step = np.max(np.abs(z_new-z))
+            prox = min(2.*prox, 8.) if step > 1.2*previous else max(0.7*prox, 1.e-4)
+            previous = step
+            z = z + (0.5 if n_miqp > 25 and step > 1.e-4 else 1.)*(z_new-z)
+            x = np.clip(z[:nx], lb, ub)
+            if npar > 0:
+                p = np.clip(z[nx:], pmin, pmax)
+
+            stalled = 0 if step < best else stalled+1
+            best = min(best, step)
+            if step <= tol or (step <= 1.e-6 and stalled >= 5):
+                status = 0
+                break
+
+        # Multipliers at the solution
+        lam = np.zeros(0)
+        if self.has_constraints:
+            A, b, S, E, _, _, r = linearize(x, p)
+            slack = b-A@x+(S@p if npar > 0 else 0.)
+            lam = self._multipliers(x, evaluate(gradients, x, p, zeros_g, zeros_h), A, slack, E)
+            r_lam = np.ones(len(lam))
+            for ii in self.ii_lam:
+                r_lam[ii[:ng]] = r
+            if verbose and np.any(lam > 0.5*M):
+                print("\033[1;33mWarning: some Lagrange multipliers are close to the big-M constant, consider increasing M.\033[0m")
+            lam = lam/r_lam
+
+        return np.hstack((x, lam, p)), status, n_miqp
 
     def best_response(self, i, x, p, rho=1e5, maxiter=200, tol=1e-8):
         """

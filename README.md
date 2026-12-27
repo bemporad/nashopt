@@ -261,6 +261,13 @@ sol = gnep.solve(x0, solver = "trf")
 
 where `trf` calls a trust-region reflective algorithm. Other supported solvers are `lm` (Levenberg-Marquardt method)
 and `hybr` (modified Powell hybrid method, only applicable when the KKT residual has as many equations as unknowns as in unconstrained NE problems).
+If no solver is specified and `hybr`, which is selected when applicable, does not find a zero KKT residual, `lm` is also tried from the same $x_0$.
+
+The solution found depends on $x_0$, especially if the game is not monotone. To try up to 50 random initial guesses if the KKT residual is not zero at the solution found from $x_0$, use the following:
+
+```python
+sol = gnep.solve(x0, n_restarts=50, seed=0)
+```
 
 In alternative, for variational GNE you can use Korpelevich's Extragradient Method (Korpelevich 1976),
 the adaptive Golden Ratio Algorithm (Malitsky 2019), the Operator Extrapolation method (Kotsalis, Lan and Li 2023),
@@ -351,6 +358,22 @@ sol = pgnep.solve(J, pmin, pmax, alpha1=alpha1, alpha2=alpha2)
 ```
 
 You can specify two further flags: `gne_warm_start`, to warm-start the optimization by computing first a GNE, and `refine_gne`, to try getting a GNE after solving the problem by refining the solution $x$ for the optimal parameter $p$ found. The refinement looks for an equilibrium close to the solution found, as other equilibria may have a worse value of $J$.
+
+### Sequential MIQP method
+As an alternative to the default method described above (`solver="nlp"`), game-design problems can be solved by **sequential mixed-integer quadratic programming**:
+
+```python
+sol = pgnep.solve(J, pmin, pmax, solver="seq_miqp")                       # MIQPs solved by Gurobi
+sol = pgnep.solve(J, pmin, pmax, solver="seq_miqp", miqp_solver="highs")  # HiGHS, slower
+```
+
+At each iteration, the gradients of the agents' Lagrangian functions and the shared constraints are linearized at the current $(x,p)$, and $J$ is replaced by a convex quadratic approximation plus a proximal term. The best GNE of the resulting linear-quadratic game is computed by MIQP. As the complementarity conditions are not relaxed, but modeled by binary variables, each iteration can change the combination of active constraints. The method is related to sequential quadratic programming with complementarity constraints <a href="#ref10">[10]</a>, <a href="#ref11">[11]</a>.
+
+Each MIQP has one binary variable per inequality constraint, including finite bounds on $x$, so the method is intended for games with a limited number of constraints. The big-M constant `M` (default: `1e4`) must be an upper bound on the multipliers and slacks of the linearized constraints. As HiGHS does not support MIQP, with `miqp_solver="highs"` each MIQP is solved by a sequence of MILPs and convex QPs.
+
+Both methods converge to local solutions in general, and neither always finds the best one. We recommend solving the problem from different initial guesses `x0`, `p0`, and keeping the best solution found.
+
+
 
 ## Linear-Quadratic Games
 When the agents' cost functions are quadratic and convex with respect to $x_i$ and all the constraints are linear, i.e.,
@@ -580,6 +603,10 @@ Discrete-Time Dynamic Games via Iterative and Data-Driven Algorithms," IEEE Tran
 > <a id="ref8"></a>[8] A. Bemporad, T. Tatarenko, "A Parametric Active-Set Algorithm for Solving Monotone Generalized Nash Equilibrium Problems," 2026.
 
 > <a id="ref9"></a>[9] K. Taji, M. Fukushima, T. Ibaraki, "A globally convergent Newton method for solving strongly monotone variational inequalities," Mathematical Programming, vol. 58, pp. 369-383, 1993.
+
+> <a id="ref10"></a>[10] S. Scholtes, "Nonconvex structures in nonlinear programming," Operations Research, vol. 52, no. 3, pp. 368-383, 2004.
+
+> <a id="ref11"></a>[11] A. Nurkanović, "Local convergence results for sequential quadratic programming with complementarity constraints," arXiv:2604.18192, 2026.
 
 ## Citation
 

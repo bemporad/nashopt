@@ -538,6 +538,8 @@ class LQ_GNEP_MILP():
                     for j in range(ncon-nbox):
                         # indices of agents involved in constraint j
                         ii = np.argwhere(G[j, :])
+                        if len(ii) < 2:
+                            continue  # no multipliers to equate (at most one agent involved)
                         i1 = int(ii[0].item())  # first agent involved
                         for k in range(1, len(ii)):  # loop not executed if only one agent involved
                             i2 = int(ii[k].item())  # other agent involved
@@ -552,6 +554,8 @@ class LQ_GNEP_MILP():
                     for j in range(nconeq):
                         # indices of agents involved in constraint j
                         ii = np.argwhere(Geq[j, :])
+                        if len(ii) < 2:
+                            continue  # no multipliers to equate (at most one agent involved)
                         i1 = int(ii[0].item())  # first agent involved
                         for k in range(1, len(ii)):  # loop not executed if only one agent involved
                             i2 = int(ii[k].item())  # other agent involved
@@ -718,6 +722,8 @@ class LQ_GNEP_MILP():
                     for j in range(ncon-nbox):
                         # indices of agents involved in constraint j
                         ii = np.argwhere(G[j, :])
+                        if len(ii) < 2:
+                            continue  # no multipliers to equate (at most one agent involved)
                         i1 = int(ii[0].item())  # first agent involved
                         for k in range(1, len(ii)):  # loop not executed if only one agent involved
                             i2 = int(ii[k].item())  # other agent involved
@@ -726,6 +732,8 @@ class LQ_GNEP_MILP():
                     for j in range(nconeq):
                         # indices of agents involved in constraint j
                         ii = np.argwhere(Geq[j, :])
+                        if len(ii) < 2:
+                            continue  # no multipliers to equate (at most one agent involved)
                         i1 = int(ii[0].item())  # first agent involved
                         for k in range(1, len(ii)):  # loop not executed if only one agent involved
                             i2 = int(ii[k].item())  # other agent involved

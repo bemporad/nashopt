@@ -16,6 +16,8 @@ from .._common.report import eval_residual, check_equilibrium_common
 
 jax.config.update("jax_enable_x64", True)
 
+ZERO_RES_TOL = 1.e-6  # GNEP.solve() makes further attempts if the 2-norm of the KKT residual is larger than this
+
 class GNEP():
     def __init__(self, sizes, f, g=None, ng=None, lb=None, ub=None, Aeq=None, beq=None, h=None, nh=None, variational=False, parametric=False, npar=0):
         """
@@ -362,7 +364,7 @@ class GNEP():
 
         return jnp.concatenate(res)
 
-    def solve(self, x0=None, max_nfev=200, tol=1e-12, solver=None, verbose=1, solver_opts=None):
+    def solve(self, x0=None, max_nfev=200, tol=1e-12, solver=None, verbose=1, solver_opts=None, n_restarts=0, seed=0):
         """ Solve the GNEP starting from initial guess x0.
 
         The KKT optimality conditions of all agents (with strict complementarity enforced
@@ -370,6 +372,14 @@ class GNEP():
         equations f(z)=0 via scipy.optimize.root (default), or as a nonlinear least-squares
         problem via scipy.optimize.least_squares. Variational GNEs are also supported by
         simply imposing equal Lagrange multipliers.
+
+        The solution found depends on the initial guess, and the solver may stop at a point where the
+        KKT residual is not zero, especially if the game is not monotone. If the 2-norm of the KKT residual
+        is larger than 1e-6:
+            - if solver=None and "hybr" was selected, the problem is solved again by "lm" from the same x0;
+            - then, up to n_restarts random initial guesses are tried, until the KKT residual is zero within
+              the same tolerance.
+        The solution with the smallest KKT residual is returned.
 
         The KKT residual system is not always exactly square (#equations == #unknowns):
             - Non-variational GNE with shared inequality constraints (g) and no shared
@@ -387,12 +397,13 @@ class GNEP():
         x0 : array-like or None
             Initial guess for the Nash equilibrium x.
         max_nfev : int, optional
-            Maximum number of function evaluations.
+            Maximum number of function evaluations, for each initial guess and solver tried.
         tol : float, optional
             Tolerance used for solver convergence.
         solver : str or None, optional
             Which backend and method to use to find the GNE. If None
             (default), automatically solve the KKT residual system with method "hybr" when the KKT residual system is square (#equations == #unknowns), or "trf" otherwise.
+            If "hybr" does not find a zero KKT residual, "lm" is also tried.
                 - "hybr": solve the KKT residual system via scipy.optimize.root with the modified   
                   Powell hybrid method. Requires the KKT residual to have exactly as many equations as
                   unknowns (the square case above); raises an error otherwise.
@@ -444,6 +455,15 @@ class GNEP():
             given field is not provided, the underlying method's own default is used (its
             initial-iterate field falls back to this method's x0 argument, and verbose
             falls back to 2 if verbose>1 else 0). See each method's docstring for details.
+        n_restarts : int, optional
+            Maximum number of random initial guesses tried if the KKT residual is not zero at the solution
+            found from x0 (default: 0). Entries of x with finite lower and upper bounds are drawn uniformly
+            between them, the others from a normal distribution centered at x0 with standard deviation
+            max(1,|x0|), and then clipped to the bounds. If solver=None, "lm" is used, or "trf" if the
+            KKT system is underdetermined, otherwise the given solver. Only available for solver in
+            {None, "hybr", "lm", "trf", "dogbox"}.
+        seed : int, optional
+            Seed of the random number generator used to draw the initial guesses (default: 0).
 
         Returns:
         --------
@@ -466,12 +486,18 @@ class GNEP():
                 inequality multiplier lambda_g* (ndarray, not a per-agent list). For
                 solver="gpan", lam is the ndarray of multipliers of the shared inequalities
                 stacked with the finite bounds, [g (or A); lb; ub].
-            stats : Statistics about the optimization result.
+            stats : Statistics about the optimization result. For solver in {None, "hybr", "lm", "trf",
+                "dogbox"}, stats.solver is the solver that found the solution returned, stats.kkt_evals the
+                total number of function evaluations, and stats.n_restarts the number of random initial
+                guesses tried.
         """
         t0 = time.perf_counter()
 
         if solver is not None:
             solver = solver.lower()
+
+        if n_restarts > 0 and solver in ("extragrad", "golden_ratio", "op_extrapolation", "gpan"):
+            raise ValueError(f"n_restarts > 0 is not supported by solver='{solver}'")
 
         if solver == "extragrad":
             from .nl_extragrad import solve_extragrad
@@ -511,7 +537,8 @@ class GNEP():
         df(z0).block_until_ready()
         jax_jit_time = time.perf_counter() - t_jit0
 
-        if solver is None:
+        is_default_solver = solver is None
+        if is_default_solver:
             # Auto-select: root-finding (hybr) if the KKT system is square, least-squares (trf) otherwise
             solver = "hybr" if f(z0).shape[0] == z0.shape[0] else "trf"
 
@@ -521,43 +548,89 @@ class GNEP():
                   "underdetermined for root-finding (solver='hybr'/'lm'). Consider setting "
                   "variational=True, or use solver='trf' or solver='dogbox' instead.\033[0m")
 
-        try:
-            if solver in ("hybr", "lm"):
-                if solver == "hybr":
-                    options = dict(xtol=tol, maxfev=max_nfev)
-                else:  # "lm"
-                    # root(method='lm')'s "maxiter" option is forwarded directly to
-                    # scipy.optimize.leastsq's `maxfev` (MINPACK lmdif/lmder) -- despite
-                    # the name, it caps function evaluations, same as max_nfev elsewhere.
-                    options = dict(ftol=tol, xtol=tol, gtol=tol, maxiter=max_nfev)
-                solution = root(f, z0, jac=df, method=solver, options=options)
+        def solve_from(z0, solver):
+            try:
+                if solver in ("hybr", "lm"):
+                    if solver == "hybr":
+                        options = dict(xtol=tol, maxfev=max_nfev)
+                    else:  # "lm"
+                        # root(method='lm')'s "maxiter" option is forwarded directly to
+                        # scipy.optimize.leastsq's `maxfev` (MINPACK lmdif/lmder) -- despite
+                        # the name, it caps function evaluations, same as max_nfev elsewhere.
+                        options = dict(ftol=tol, xtol=tol, gtol=tol, maxiter=max_nfev)
+                    solution = root(f, z0, jac=df, method=solver, options=options)
+                    if verbose > 0:
+                        color = "\033[1;32m" if solution.success else "\033[1;31m"
+                        print(f"{color}{solution.message}\033[0m")
+                    if verbose > 1:
+                        print("\033[1;33mNote: verbose=2 live progress reporting is only available "
+                              "for solver in {'trf','dogbox'}; showing termination report only.\033[0m")
+                else:  # "trf" or "dogbox"
+                    solution = least_squares(f, z0, jac=df, method=solver, verbose=verbose,
+                                             ftol=tol, xtol=tol, gtol=tol, max_nfev=max_nfev)
+            except Exception as e:
+                if solver in ("hybr", "lm"):
+                    raise RuntimeError(
+                        f"Error in root solver (method='{solver}'): {str(e)} "
+                        "The KKT system may be non-square for this problem configuration "
+                        "(see solve() docstring). Try 'lm' if using 'hybr' (tolerates a mildly "
+                        "overdetermined system), or fall back to solver='trf'/'dogbox' if the "
+                        "system is underdetermined; consider also variational=True.") from e
+                else:
+                    raise RuntimeError(
+                        f"Error in least_squares solver: {str(e)} If you are using 'lm', try using "
+                        "'trf' instead.") from e
+            if verbose > 0 and solution.nfev == max_nfev:
+                print(
+                    "\033[1;33mWarning: maximum number of function evaluations reached.\033[0m")
+            return solution
+
+        def norm_of(solution):
+            norm_res = np.linalg.norm(solution.fun)
+            return norm_res if np.isfinite(norm_res) else np.inf
+
+        solution = solve_from(z0, solver)
+        norm_res = norm_of(solution)
+        kkt_evals = solution.nfev  # number of function evaluations
+        restarts = 0
+
+        if norm_res > ZERO_RES_TOL:
+            # Further attempts: "lm" from the same initial guess if "hybr" was auto-selected, then random initial guesses
+            try_lm = is_default_solver and solver == "hybr"
+            restart_solver = solver
+            if is_default_solver:
+                restart_solver = "lm" if solution.fun.shape[0] >= z0.shape[0] else "trf"
+            rng = np.random.default_rng(seed)
+            lb, ub = np.asarray(self.lb), np.asarray(self.ub)
+            is_box = np.isfinite(lb) & np.isfinite(ub)
+            lb_box, ub_box = np.where(is_box, lb, 0.), np.where(is_box, ub, 0.)
+
+            while norm_res > ZERO_RES_TOL and (try_lm or restarts < n_restarts):
+                if try_lm:
+                    try_lm = False
+                    z0_new, solver_new = z0, "lm"
+                    msg = "trying solver 'lm'"
+                else:
+                    restarts += 1
+                    x0_new = np.asarray(x0)+np.maximum(1., np.abs(x0))*rng.standard_normal(self.nvar)
+                    x0_new = np.where(is_box, rng.uniform(lb_box, ub_box), np.clip(x0_new, lb, ub))
+                    z0_new, solver_new = z0.at[:self.nvar].set(x0_new), restart_solver
+                    msg = f"trying random initial guess {restarts}/{n_restarts} with solver '{solver_new}'"
                 if verbose > 0:
-                    color = "\033[1;32m" if solution.success else "\033[1;31m"
-                    print(f"{color}{solution.message}\033[0m")
-                if verbose > 1:
-                    print("\033[1;33mNote: verbose=2 live progress reporting is only available "
-                          "for solver in {'trf','dogbox'}; showing termination report only.\033[0m")
-            else:  # "trf" or "dogbox"
-                solution = least_squares(f, z0, jac=df, method=solver, verbose=verbose,
-                                         ftol=tol, xtol=tol, gtol=tol, max_nfev=max_nfev)
-        except Exception as e:
-            if solver in ("hybr", "lm"):
-                raise RuntimeError(
-                    f"Error in root solver (method='{solver}'): {str(e)} "
-                    "The KKT system may be non-square for this problem configuration "
-                    "(see solve() docstring). Try 'lm' if using 'hybr' (tolerates a mildly "
-                    "overdetermined system), or fall back to solver='trf'/'dogbox' if the "
-                    "system is underdetermined; consider also variational=True.") from e
-            else:
-                raise RuntimeError(
-                    f"Error in least_squares solver: {str(e)} If you are using 'lm', try using "
-                    "'trf' instead.") from e
+                    print(f"||KKT residual||_2 = {norm_res:.3e}, {msg}")
+                try:
+                    solution_new = solve_from(z0_new, solver_new)
+                except RuntimeError as e:
+                    # for example, the functions of the game are not defined at the initial guess
+                    if verbose > 0:
+                        print(f"\033[1;33mWarning: {e}\033[0m")
+                    continue
+                kkt_evals += solution_new.nfev
+                if norm_of(solution_new) < norm_res:
+                    solution, solver, norm_res = solution_new, solver_new, norm_of(solution_new)
+
         z_star = solution.x
         res = solution.fun
-        kkt_evals = solution.nfev  # number of function evaluations
-        if verbose>0 and kkt_evals == max_nfev:
-            print(
-                "\033[1;33mWarning: maximum number of function evaluations reached.\033[0m")
 
         x = z_star[:self.nvar]
         lam = []
@@ -575,6 +648,7 @@ class GNEP():
         stats.kkt_evals = kkt_evals
         stats.elapsed_time = t0
         stats.jax_jit_time = jax_jit_time
+        stats.n_restarts = restarts
         
         sol = SimpleNamespace()
         sol.x = np.asarray(x)
