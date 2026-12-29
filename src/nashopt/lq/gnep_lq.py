@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from functools import partial
 import daqp
 from ctypes import c_double, c_int
-from .._common.optional_deps import get_gurobi, get_highspy
+from .._common.optional_deps import get_gurobi, get_highspy, get_pyscipopt
 from .prox_admm_gne import solve as solve_prox_admm
 from .lq_gnep_lemke import solve as solve_lemke
 from .log_ipm_gnep import solve as solve_log_ipm
@@ -20,12 +20,12 @@ from .qp_gnep import qp_gnep
 from .extragrad_lq import extragradient_gnep
 from .operator_extrapolation import operator_extrapolation_gnep
 from .gpaq import gpaq
-from .milp_gnep import LQ_GNEP_MILP, check_formulation
+from .milp_gnep import LQ_GNEP_MILP, check_formulation, check_use_sos1
 from .._common.report import check_equilibrium_common
 from .._common.optional_deps import add_box_constraints
 
 class GNEP_LQ():
-    def __init__(self, dim, Q, c, F=None, lb=None, ub=None, pmin=None, pmax=None, A=None, b=None, S=None, Aeq=None, beq=None, Seq=None, D_pwa=None, E_pwa=None, h_pwa=None, Q_J=None, c_J=None, M=1e4, variational=False, solver="highs", formulation="bigM"):
+    def __init__(self, dim, Q, c, F=None, lb=None, ub=None, pmin=None, pmax=None, A=None, b=None, S=None, Aeq=None, beq=None, Seq=None, D_pwa=None, E_pwa=None, h_pwa=None, Q_J=None, c_J=None, M=1e4, variational=False, solver="highs", formulation="bigM", use_sos1=False):
         """Given a (multiparametric) generalized Nash equilibrium problem with N agents,
         convex quadratic objectives, and linear constraints, solve the following game-design problem
 
@@ -109,14 +109,16 @@ class GNEP_LQ():
             Linear term of the convex quadratic objective function for designing the game.
         M   : float
             Big-M constant for complementary slackness condition. This must be an upper bound
-            on the Lagrange multipliers lam(i,j) and on the slack variables y(j). If M = Inf (np.inf),
-            the input flag formulation is forced to "alpha", which does not require any big-M constant.
+            on the Lagrange multipliers lam(i,j) and on the slack variables y(j). It is not used with
+            SOS1 constraints (see use_sos1). If M = Inf (np.inf), the input flag formulation is forced to
+            "alpha", which does not require any big-M constant, unless use_sos1=True.
         variational : bool
             If True, search for a variational GNE.
         solver : str
             Solver used to solve the GNE:
             - "highs" (default) mixed-integer programming solver
             - "gurobi" mixed-integer programming solver
+            - "scip" mixed-integer programming solver (requires the package pyscipopt)
             - "qp_gnep" quadratic programming solver for variational non-parametric GNEPs (Bemporad, Tatarenko, 2026, arXiv 2608.07336)
             - "extragradient" Korpelevich's Extragradient method for variational non-parametric GNEPs (Korpelevich, 1976),
                using DAQP for evaluating projections (Bemporad, Tatarenko, 2026, arXiv 2608.07336)
@@ -131,7 +133,8 @@ class GNEP_LQ():
             - "gpaq" parametric active-set method gPAQ (Bemporad, Tatarenko, 2026), only for monotone
                variational non-parametric GNEPs (see nashopt.lq.gpaq).
         formulation : str
-            Mixed-integer formulation of the KKT conditions, only used by the "highs" and "gurobi" solvers:
+            Mixed-integer formulation of the KKT conditions, only used by the "highs", "gurobi", and "scip"
+            solvers when use_sos1=False:
             - "bigM" (default) big-M formulation of the complementarity conditions, based on the constant M
             - "alpha" big-M-free formulation of (Pardalos and Rosen, 1988), extended to GNEPs, in which all
                KKT variables are scaled by a variable alpha in [0, 1] that is maximized, so that
@@ -140,6 +143,12 @@ class GNEP_LQ():
                This formulation is forced when M = Inf.
                Only for pure GNEPs, i.e., without free parameters (a fixed parameter pmin = pmax is allowed)
                and without game-design objective. See nashopt.lq.milp_gnep.LQ_GNEP_MILP for details.
+        use_sos1 : bool
+            If True, the complementarity conditions are imposed by special ordered sets of type 1 (SOS1), i.e.,
+            by requiring that at most one of lam(i,j) and the slack of the j-th constraint is nonzero, without any
+            big-M constant. If False (default), they are modeled by binary variables, according to the given
+            formulation. Only used by the mixed-integer programming solvers "gurobi" and "scip". An error is
+            raised if use_sos1=True and solver="highs", as HiGHS does not support SOS1 constraints.
 
         (C) 2025-2026 Alberto Bemporad
         """
@@ -226,8 +235,6 @@ class GNEP_LQ():
         if has_quad_objective:
             if Q_J is None:
                 raise ValueError("No quadratic term specified for game objective, use J(x,p) = c_J @ [x;p] = D_pwa@x + E_pwa@p for linear objectives")
-            if solver == "highs":
-                raise ValueError("HiGHS solver does not support quadratic objective functions, use solver='gurobi'")
             if c_J is None:
                     c_J = np.zeros((nx + npar))
             if not Q_J.shape == (nx + npar, nx + npar):
@@ -291,7 +298,7 @@ class GNEP_LQ():
             has_params = False  # no parameters anymore
             npar = 0
 
-        mip_solvers = ["highs", "gurobi"]
+        mip_solvers = ["highs", "gurobi", "scip"]
         vgne_solvers = ["qp_gnep", "extragradient", "op_extrap", "prox_admm", "lemke", "lemke_dual", "log_ipm", 'dr_daqp', 'gpaq']
         solvers = mip_solvers + vgne_solvers
 
@@ -306,6 +313,13 @@ class GNEP_LQ():
                     "\033[1;33mWarning: Gurobi not installed, switching to HiGHS solver.\033[0m")
                 solver = "highs"
             is_mip = True
+
+        if solver == 'scip':
+            if get_pyscipopt() is None:
+                print(
+                    "\033[1;33mWarning: SCIP not installed (package pyscipopt), switching to HiGHS solver.\033[0m")
+                solver = "highs"
+            is_mip = True
         
         if solver in vgne_solvers:
             if not variational:
@@ -318,7 +332,10 @@ class GNEP_LQ():
                 raise ValueError(f"Solution method '{solver}' can only solve GNEPs with at least 2 agents")
             is_mip = False
 
-        if solver == "highs":
+        if solver == "highs" and has_quad_objective:
+            raise ValueError("HiGHS solver does not support quadratic objective functions, use solver='gurobi' or 'scip'")
+
+        if solver in ("highs", "scip"):  # SCIP solves the model built by HiGHS
             highspy = get_highspy()
             if highspy is None:
                 raise ValueError("HiGHS solver not installed.")
@@ -330,13 +347,15 @@ class GNEP_LQ():
             inf = np.inf
         
         formulation = check_formulation(formulation)
-        if np.isinf(M):
+        use_sos1 = is_mip and check_use_sos1(solver, use_sos1, formulation)
+        if np.isinf(M) and not use_sos1:
             formulation = "alpha"  # no finite big-M constant: use the big-M-free formulation
         if is_mip and formulation == "alpha" and (has_params or has_pwa_objective or has_quad_objective):
             raise ValueError("The 'alpha' formulation" + (" (forced by M = Inf)" if np.isinf(M) else "") + " is only available for pure GNEPs, without free parameters and without game-design objective function")
 
         self.solver = solver
-        self.formulation = formulation
+        self.formulation = "SOS1" if use_sos1 else formulation
+        self.use_sos1 = use_sos1
         self.is_mip = is_mip
 
         # Deal with variable bounds
@@ -356,7 +375,7 @@ class GNEP_LQ():
             mip = LQ_GNEP_MILP(dim, Q, c, F, lb, ub, pmin, pmax, A, b, S, Aeq, beq, Seq,
                                D_pwa=D_pwa, E_pwa=E_pwa, h_pwa=h_pwa, Q_J=Q_J, c_J=c_J, M=M,
                                variational=variational, has_params=has_params, solver=solver,
-                               formulation=formulation)
+                               formulation=formulation, use_sos1=use_sos1)
             A = mip.A
             b = mip.b
             S = mip.S
@@ -451,12 +470,14 @@ class GNEP_LQ():
                 lb <= x <= ub                    (variable bounds, possibly infinite)
                 pmin <= p <= pmax            
 
+        If use_sos1=True was specified during object construction ("gurobi" and "scip" only), the binary variables delta(j) and the constraints depending on M are replaced by the condition that at most one of lam(i,j) and the slack of the j-th inequality constraint is nonzero, imposed by a special ordered set of type 1 (SOS1).
+
         If D_pwa, E_pwa, h_pwa, Q_J, and c_J are None, the objective function is omitted, and only an equilibrium point is searched for. If pmin = pmax (or pmin,pmax are None), the problem reduces to finding a solution to a standard (non-parametric) GNEP-QP (or, in case infinitely many exist, the one
         minimizing f(x,p)). The MILP solver specified during object construction is used to solve the problem.
 
         When multiple solutions are searched for (max_solutions > 1), the MIP is solved multiple times, adding a "no-good" cut after each solution found to exclude it from the feasible set.
         
-        MILP is used when no quadratic objective function is specified, otherwise MIQP is used (only Gurobi supported). 
+        MILP is used when no quadratic objective function is specified, otherwise MIQP is used (only Gurobi and SCIP supported). 
         
         Alternatively, if the solver specified is "prox_admm", "lemke", "lemke_dual", "log_ipm", "dr_daqp", or "gpaq", the corresponding algorithm is used to solve the variational GNEP without parameters (or with a fixed parameter) and without PWA or quadratic objective function. 
 
@@ -469,12 +490,13 @@ class GNEP_LQ():
         solver_options : dict
             Dictionary of solver-specific options to set before solving (not required by MIP solvers).
             
-            For 'highs' and 'gurobi' solvers, the following options are supported:
+            For 'highs', 'gurobi', and 'scip' solvers, the following options are supported:
                 time_limit : Time limit in seconds
                 mip_gap : Relative MIP gap tolerance
-                int_feas_tol : 'gurobi' only: integer feasibility tolerance IntFeasTol (default: 1e-9,
-                    the smallest value allowed by Gurobi, to prevent spurious multipliers lam <= M*delta
-                    on inactive constraints when delta is slightly larger than zero)
+                int_feas_tol : 'gurobi' and 'scip' only: integer feasibility tolerance, IntFeasTol in Gurobi
+                    (default: 1e-9, the smallest value allowed by Gurobi, to prevent spurious multipliers
+                    lam <= M*delta on inactive constraints when delta is slightly larger than zero) and
+                    numerics/feastol in SCIP (default: 1e-7)
                 alpha_tol : only for formulation="alpha": declare that no (further) GNE exists if
                     alpha* <= alpha_tol (default: 1e-6)
                 alpha_target : only for formulation="alpha": stop the MIP solver as soon as a GNE
@@ -574,7 +596,7 @@ class GNEP_LQ():
                     - shared inequality constraints
                     - finite lower bounds for agent i
                     - finite upper bounds for agent i
-                delta = binary variables for shared inequalities (if any)
+                delta = binary variables for shared inequalities (if any): delta(j) = 1 if constraint j is active
                 mu = list of Lagrange multipliers for equalities for each agent (if any)
                 eps = optimal value of the objective function (if xdes is provided)
                 alpha = scaling alpha in (alpha_tol, 1] (only for formulation="alpha", otherwise None):

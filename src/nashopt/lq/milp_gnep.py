@@ -9,7 +9,8 @@
 import numpy as np
 import time
 from types import SimpleNamespace
-from .._common.optional_deps import get_gurobi, get_highspy
+from .._common.optional_deps import get_gurobi, get_highspy, get_pyscipopt
+from .scip_solver import solve_scip
 
 FORMULATIONS = ["bigM", "alpha"]
 # Default early-stopping target of the "alpha" formulation:
@@ -31,10 +32,42 @@ def check_formulation(formulation):
     raise ValueError(f"formulation must be one of {', '.join(FORMULATIONS)}")
 
 
+def check_use_sos1(solver, use_sos1=False, formulation="bigM"):
+    """Return True if the complementarity conditions are imposed by SOS1 constraints, or False if they
+    are modeled by binary variables, according to the given formulation."""
+    if use_sos1 and solver == "highs":
+        raise ValueError("HiGHS does not support SOS1 constraints: set use_sos1=False, or solver='gurobi' or 'scip'")
+    if use_sos1 and check_formulation(formulation) == "alpha":
+        raise ValueError("The 'alpha' formulation does not use SOS1 constraints: set use_sos1=False, or formulation='bigM'")
+    return bool(use_sos1)
+
+
 class LQ_GNEP_MILP():
-    def __init__(self, dim, Q, c, F, lb, ub, pmin, pmax, A, b, S, Aeq, beq, Seq, D_pwa=None, E_pwa=None, h_pwa=None, Q_J=None, c_J=None, M=1e4, variational=False, has_params=False, solver="highs", formulation="bigM"):
+    def __init__(self, dim, Q, c, F, lb, ub, pmin, pmax, A, b, S, Aeq, beq, Seq, D_pwa=None, E_pwa=None, h_pwa=None, Q_J=None, c_J=None, M=1e4, variational=False, has_params=False, solver="highs", formulation="bigM", use_sos1=False):
         """Build the mixed-integer program encoding the KKT conditions of a (multiparametric)
         linear-quadratic GNEP, plus an optional game-design objective.
+
+        With use_sos1=True ("gurobi" and "scip" only), the complementarity conditions are imposed
+        by special ordered sets of type 1 (SOS1), i.e., sets of variables of which at most one is nonzero:
+
+            min_{x,p,lam,mu,s,eps} sum(eps[k])  (if D_pwa,E_pwa,h_pwa provided)
+                                   + 0.5 *[x;p]^T Q_J [x;p] + c_J^T [x;p]  (if Q_J provided)
+            s.t.
+                eps[k] >= D_pwa[k](i,:) x + E_pwa[k](i,:) p + h_pwa[k](i), i=1,...,nk
+                Q_ii x_i + c_i + F_i p + Q_{i(-i)} x(-i) + A_i^T lam_i + Aeq_i^T mu_i = 0
+                A x + s = b + S p
+                Aeq x = beq + Seq p
+                lam(i,j) >= 0, s(j) >= 0
+                {lam(i,j), s(j)} is a SOS1
+                lb <= x <= ub
+                pmin <= p <= pmax
+
+        This formulation requires neither a big-M constant nor binary variables. Binary variables delta(j)
+        are only added when multiple solutions are searched for, see solve(), by also requiring that
+        {delta(j), s(j)} and {1-delta(j), lam(i,j)} are SOS1.
+
+        With use_sos1=False (default), the complementarity conditions are modeled by binary variables,
+        according to the given formulation.
 
         With formulation="bigM" (default), the complementarity conditions are modeled via big-M
         constraints:
@@ -131,18 +164,21 @@ class LQ_GNEP_MILP():
         D_pwa, E_pwa, h_pwa : lists of np.ndarray or None
             Convex PWA game-design objective.
         Q_J, c_J : np.ndarray or None
-            Convex quadratic game-design objective (Gurobi only).
+            Convex quadratic game-design objective (Gurobi and SCIP only).
         M : float
-            Big-M constant for the complementarity conditions (not used by the "alpha" formulation).
-            If M = Inf, formulation is forced to "alpha".
+            Big-M constant for the complementarity conditions (not used with SOS1 constraints and by the
+            "alpha" formulation). If M = Inf, formulation is forced to "alpha", unless use_sos1=True.
         variational : bool
             If True, impose equal multipliers across agents for each shared constraint.
         has_params : bool
             If True, p is a decision variable in [pmin, pmax].
         solver : str
-            "highs" or "gurobi".
+            "highs", "gurobi", or "scip".
         formulation : str
-            "bigM" (default) or "alpha" (forced if M = Inf).
+            "bigM" (default) or "alpha" (forced if M = Inf), only used if use_sos1=False.
+        use_sos1 : bool
+            If True, impose the complementarity conditions by SOS1 constraints ("gurobi" and "scip" only).
+            Default: False.
 
         (C) 2025-2026 Alberto Bemporad
         """
@@ -159,7 +195,10 @@ class LQ_GNEP_MILP():
         nconeq = Aeq.shape[0] if has_eq_constraints else 0
 
         formulation = check_formulation(formulation)
-        if np.isinf(M):
+        use_sos1 = check_use_sos1(solver, use_sos1, formulation)
+        if use_sos1:
+            formulation = "SOS1"
+        elif np.isinf(M):
             formulation = "alpha"  # no finite big-M constant: use the big-M-free formulation
         is_alpha = (formulation == "alpha")
         if is_alpha and (has_params or has_pwa_objective or has_quad_objective):
@@ -168,10 +207,15 @@ class LQ_GNEP_MILP():
         # constant terms c, b, beq are multiplied by the scaling variable alpha.
         Mbig = 1.0 if is_alpha else M
 
-        if solver == "highs":
+        if solver in ("highs", "scip"):
+            # SCIP solves the model built by HiGHS, plus the SOS1 constraints and the quadratic objective
             highspy = get_highspy()
             if highspy is None:
                 raise ValueError("HiGHS solver not installed.")
+            if solver == "scip" and get_pyscipopt() is None:
+                raise ValueError("SCIP solver not installed.")
+            if solver == "highs" and has_quad_objective:
+                raise ValueError("HiGHS solver does not support quadratic objective functions, use solver='gurobi' or 'scip'")
             inf = highspy.kHighsInf
         elif solver == "gurobi":
             gp = get_gurobi()
@@ -179,7 +223,7 @@ class LQ_GNEP_MILP():
                 raise ValueError("Gurobi solver not installed.")
             inf = gp.GRB.INFINITY
         else:
-            raise ValueError("solver must be either 'highs' or 'gurobi'")
+            raise ValueError("solver must be 'highs', 'gurobi', or 'scip'")
 
         if any(ub < inf) or any(lb > -inf):
             # Embed variable bounds into inequality constraints
@@ -275,7 +319,9 @@ class LQ_GNEP_MILP():
         # [ x (0..nx-1) | p (nx..nx+npar-1) | y | lam | delta ]
         def idx_x(j, i): return cum_dim_x[j] + i
 
-        if solver == 'highs':
+        sos1 = []  # pairs (multiplier, slack), of which at most one is nonzero
+
+        if solver in ('highs', 'scip'):
             if has_params:
                 def idx_p(t): return nx + t
             else:
@@ -283,6 +329,7 @@ class LQ_GNEP_MILP():
 
             if has_ineq_constraints:
                 def idx_lam(j, k): return nx + npar + cum_dim_lam[j] + k
+                # with SOS1 constraints, the slack variables take the place of the binary variables
                 def idx_delta(k): return nx + npar + nlam + k
             else:
                 idx_lam = None
@@ -311,6 +358,8 @@ class LQ_GNEP_MILP():
             self.idx_alpha = idx_alpha
 
             mip = highspy.Highs()
+            if solver == "scip":
+                mip.setOptionValue("log_to_console", False)  # HiGHS only stores the model
 
             # ------------------------------------------------------------------
             # 1. Add variables with bounds
@@ -336,15 +385,20 @@ class LQ_GNEP_MILP():
                     for k in range(dim_lam[j]):
                         mip.addVar(0.0, inf)
 
-                # delta: binary => bounds [0,1] + integrality = integer
-                for k in range(ncon):
-                    mip.addVar(0.0, 1.0)
+                if use_sos1:
+                    # slack variables: s >= 0
+                    for k in range(ncon):
+                        mip.addVar(0.0, inf)
+                else:
+                    # delta: binary => bounds [0,1] + integrality = integer
+                    for k in range(ncon):
+                        mip.addVar(0.0, 1.0)
 
-                # Mark delta columns as integer
-                # (Binary is simply integer with bounds [0,1])
-                for k in range(ncon):
-                    col = idx_delta(k)
-                    mip.changeColIntegrality(col, highspy.HighsVarType.kInteger)
+                    # Mark delta columns as integer
+                    # (Binary is simply integer with bounds [0,1])
+                    for k in range(ncon):
+                        col = idx_delta(k)
+                        mip.changeColIntegrality(col, highspy.HighsVarType.kInteger)
 
             if has_eq_constraints:
                 # mu: free
@@ -428,7 +482,13 @@ class LQ_GNEP_MILP():
                                     np.array(indices, dtype=np.int64),
                                     np.array(values, dtype=np.double))
 
-            if has_ineq_constraints:
+            if has_ineq_constraints and use_sos1:
+                # (b),(c) at most one of lam(i,j), s(j) is nonzero
+                for j in range(N):
+                    for ind_lam, k in enumerate(np.flatnonzero(G[:, j])):
+                        sos1.append((int(idx_lam(j, ind_lam)), int(idx_delta(k))))
+
+            elif has_ineq_constraints:
                 # (b) 0 <= lam(i,j) <= M * delta(j)
                 for j in range(N):
                     ind_lam = 0
@@ -468,7 +528,8 @@ class LQ_GNEP_MILP():
                     values = np.array(values, dtype=np.double)
                     mip.addRow(-inf, upper, len(indices), indices, values)
 
-                # (d) A x <= b + S p
+            if has_ineq_constraints:
+                # (d) A x <= b + S p, or A x + s = b + S p with SOS1 constraints
                 for i in range(ncon):
                     indices = []
                     values = []
@@ -495,8 +556,11 @@ class LQ_GNEP_MILP():
                             indices.append(idx_alpha)
                             values.append(-rhs)
                         rhs = 0.0
+                    if use_sos1:
+                        indices.append(idx_delta(i))
+                        values.append(1.0)
                     num_nz = len(indices)
-                    mip.addRow(-inf, rhs, num_nz,
+                    mip.addRow(rhs if use_sos1 else -inf, rhs, num_nz,
                                 np.array(indices, dtype=np.int64),
                                 np.array(values, dtype=np.double))
 
@@ -601,6 +665,11 @@ class LQ_GNEP_MILP():
                     # Define objective function: min eps
                     mip.changeColCost(idx_eps(k), 1.0)
 
+            if has_quad_objective:
+                # SCIP only: linear term here, the quadratic term is added by solve_scip
+                for i in range(nx + npar):
+                    mip.changeColCost(i, float(c_J[i]))
+
             self.model = mip
 
         else:  # solver == "gurobi"
@@ -624,8 +693,14 @@ class LQ_GNEP_MILP():
                 for j in range(N):
                     lam_j = m.addVars(range(dim_lam[j]), lb=0.0, ub=inf, vtype=gp.GRB.CONTINUOUS, name=f"lam_{j}")
                     lam.append(lam_j)
-                # delta: binary
-                delta = m.addVars(range(ncon), vtype=gp.GRB.BINARY, name="delta")
+                if use_sos1:
+                    # slack variables: s >= 0. No binary variables
+                    slack = m.addVars(range(ncon), lb=0.0, ub=inf, vtype=gp.GRB.CONTINUOUS, name="slack")
+                    self.slack = slack
+                    delta = None
+                else:
+                    # delta: binary
+                    delta = m.addVars(range(ncon), vtype=gp.GRB.BINARY, name="delta")
                 self.lam = lam
                 self.delta = delta
             else:
@@ -693,7 +768,18 @@ class LQ_GNEP_MILP():
 
                 m.addConstrs((KKT1[i] == 0. for i in range(dim[j])), name=f"KKT1_agent_{j}")
 
-            if has_ineq_constraints:
+            if has_ineq_constraints and use_sos1:
+                # (b),(c) at most one of lam(i,j), s(j) is nonzero
+                for j in range(N):
+                    for ind_lam, k in enumerate(np.flatnonzero(G[:, j])):
+                        sos1.append((lam[j][ind_lam], slack[k]))
+                        m.addSOS(gp.GRB.SOS_TYPE1, sos1[-1])
+
+                # (d) A x + s = b + S p
+                for i in range(ncon):
+                    m.addConstr(gp.quicksum(A[i,k]*x[k] for k in range(nx)) + slack[i] == b[i] + gp.quicksum(S[i,t]*p[t] for t in range(npar) if has_params), name=f"shared_ineq_constr_{i}")
+
+            elif has_ineq_constraints:
                 # (b) 0 <= lam(i,j) <= M * delta(j)
                 for j in range(N):
                     ind_lam = 0
@@ -761,6 +847,10 @@ class LQ_GNEP_MILP():
 
         self.solver = solver
         self.formulation = formulation
+        self.use_sos1 = use_sos1
+        self.sos1 = sos1
+        self.has_binaries = has_ineq_constraints and not use_sos1
+        self.Q_J = Q_J
         self.nx = nx
         self.npar = npar
         self.N = N
@@ -781,6 +871,41 @@ class LQ_GNEP_MILP():
         self.dim_lam = dim_lam
         self.dim_mu = dim_mu
 
+    def _add_binaries(self):
+        """Add the binary variables delta(j) to the formulation based on SOS1 constraints, where delta(j) = 1
+        means that the j-th inequality constraint is active: {delta(j), s(j)} and {1-delta(j), lam(i,j)}, for all
+        agents i involved in the constraint, are SOS1. They are only needed to enumerate the solutions."""
+
+        ncon = self.ncon
+        # pairs (agent, constraint), in the same order as the pairs (multiplier, slack) in self.sos1
+        rows = [k for j in range(self.N) for k in np.flatnonzero(self.G[:, j])]
+        lam = [pair[0] for pair in self.sos1]
+
+        if self.solver == 'gurobi':
+            gp = get_gurobi()
+            m = self.model
+            delta = m.addVars(range(ncon), vtype=gp.GRB.BINARY, name="delta")
+            inactive = m.addVars(range(ncon), lb=0.0, ub=1.0, vtype=gp.GRB.CONTINUOUS, name="inactive")
+            m.addConstrs((delta[k] + inactive[k] == 1. for k in range(ncon)), name="active_or_inactive")
+            for k in range(ncon):
+                m.addSOS(gp.GRB.SOS_TYPE1, [delta[k], self.slack[k]])
+            for lam_k, k in zip(lam, rows):
+                m.addSOS(gp.GRB.SOS_TYPE1, [inactive[k], lam_k])
+            self.delta = delta
+        else:
+            highspy = get_highspy()
+            slack = [int(self.idx_delta(k)) for k in range(ncon)]
+            first = self.model.getNumCol()
+            for k in range(2*ncon):
+                self.model.addVar(0.0, 1.0)
+            for k in range(ncon):
+                self.model.changeColIntegrality(first + k, highspy.HighsVarType.kInteger)
+                self.model.addRow(1.0, 1.0, 2, np.array([first + k, first + ncon + k], dtype=np.int64), np.ones(2))
+            self.sos1 = self.sos1 + [(first + k, slack[k]) for k in range(ncon)] + \
+                [(first + ncon + k, lam_k) for lam_k, k in zip(lam, rows)]
+            self.idx_delta = lambda k: first + k
+        self.has_binaries = True
+
     def solve(self, max_solutions=1, verbose=0, solver_options=None):
         """Solve the MILP/MIQP. When max_solutions > 1, the problem is solved repeatedly, adding a
         "no-good" cut after each solution found to exclude its combination of active constraints.
@@ -795,10 +920,11 @@ class LQ_GNEP_MILP():
             Supported keys:
                 time_limit : Time limit in seconds
                 mip_gap : Relative MIP gap tolerance
-                int_feas_tol : 'gurobi' only: integer feasibility tolerance IntFeasTol (default: 1e-9,
-                    the smallest value allowed by Gurobi). With the default IntFeasTol = 1e-5, a value
-                    delta(j) = 1e-5 would be accepted as zero, allowing a spurious multiplier
-                    lam(i,j) <= M*delta(j) on an inactive constraint.
+                int_feas_tol : 'gurobi' and 'scip' only: integer feasibility tolerance. In SCIP, it is the
+                    tolerance numerics/feastol, that also applies to the constraints (default: 1e-7). In
+                    Gurobi, it is IntFeasTol (default: 1e-9, the smallest value allowed). With the default
+                    IntFeasTol = 1e-5 of Gurobi, a value delta(j) = 1e-5 would be accepted as zero, allowing
+                    a spurious multiplier lam(i,j) <= M*delta(j) on an inactive constraint.
                 alpha_tol : "alpha" formulation only: the GNEP is declared to have no (further)
                     solution if alpha* <= alpha_tol (default: 1e-6). No lower bound is imposed on alpha.
                 alpha_target : "alpha" formulation only: stop the MIP solver as soon as a feasible
@@ -813,8 +939,10 @@ class LQ_GNEP_MILP():
         solutions : list of SimpleNamespace
             List (possibly empty) of solutions, each with fields x, p, lam, delta, mu, eps,
             alpha, status_str, G, Geq, elapsed_time (see GNEP_LQ.solve). The field alpha is the
-            scaling alpha in (alpha_tol, 1] of the "alpha" formulation (None for "bigM"): the
+            scaling alpha in (alpha_tol, 1] of the "alpha" formulation (None otherwise): the
             optimal alpha* if alpha_target is None, otherwise alpha* or any alpha >= alpha_target.
+            With SOS1 constraints, delta(j) = 1 if the j-th inequality constraint is active at x, unless
+            the binary variables have been added to search for multiple solutions.
 
         (C) 2025-2026 Alberto Bemporad
         """
@@ -835,6 +963,8 @@ class LQ_GNEP_MILP():
 
         if not self.has_ineq_constraints:
             max_solutions = 1  # no binary variables to enumerate
+        if max_solutions > 1 and not self.has_binaries:
+            self._add_binaries()
 
         if solver_options is None:
             solver_options = {}
@@ -875,6 +1005,13 @@ class LQ_GNEP_MILP():
                 self.model.setOptionValue("objective_target",
                                           -alpha_target if alpha_target is not None else -inf)
 
+        elif self.solver == 'scip':
+            idx_lam = self.idx_lam
+            idx_mu = self.idx_mu
+            idx_delta = self.idx_delta
+            idx_eps = self.idx_eps
+            inf = get_highspy().kHighsInf
+
         else:
             gp = get_gurobi()
             self.model.setParam('OutputFlag', verbose >=2)
@@ -884,6 +1021,8 @@ class LQ_GNEP_MILP():
             if "mip_gap" in solver_options:
                 self.model.setParam('MIPGap', solver_options["mip_gap"])
             self.model.setParam('IntFeasTol', solver_options.get("int_feas_tol", 1e-9))
+            if self.use_sos1:
+                self.model.setParam('FeasibilityTol', 1e-9)  # the default 1e-6 may give inaccurate multipliers
             if is_alpha:
                 # early stop when alpha >= alpha_target (max alpha); always set, since the model
                 # is reused across calls (+inf = disabled for a maximization problem)
@@ -918,6 +1057,17 @@ class LQ_GNEP_MILP():
                     if verbose >= 1:
                         print(f"HiGHS solver status: {status_str}")
                     go = False
+            elif self.solver == 'scip':
+                sol_scip = solve_scip(self.model.getLp(), self.sos1, self.Q_J,
+                                      time_limit=solver_options.get("time_limit", None),
+                                      mip_gap=solver_options.get("mip_gap", None),
+                                      feas_tol=solver_options.get("int_feas_tol", 1e-7),
+                                      objective_target=-alpha_target if alpha_target is not None else None,
+                                      verbose=verbose >= 2)
+                status_str = sol_scip.status_str
+                go = sol_scip.x is not None
+                if not go and verbose >= 1:
+                    print(f"SCIP solver status: {status_str}")
             else:
                 self.model.optimize()
                 target_reached = (alpha_target is not None and
@@ -936,11 +1086,13 @@ class LQ_GNEP_MILP():
                 if self.solver == 'highs':
                     sol = self.model.getSolution()
                     x_full = np.array(sol.col_value, dtype=float)
+                elif self.solver == 'scip':
+                    x_full = sol_scip.x
                 else:
                     x_full = np.array(list(self.model.getAttr('X', self.x).values()))
 
                 if is_alpha:
-                    if self.solver == 'highs':
+                    if self.solver != 'gurobi':
                         alpha = float(x_full[self.idx_alpha])
                     else:
                         alpha = float(self.alpha.X)
@@ -952,6 +1104,8 @@ class LQ_GNEP_MILP():
                         if self.has_ineq_constraints:
                             if self.solver == 'highs':
                                 alpha_bound = -float(self.model.getInfo().mip_dual_bound)
+                            elif self.solver == 'scip':
+                                alpha_bound = -float(sol_scip.dual_bound)
                             else:
                                 alpha_bound = float(self.model.ObjBound)
                         else:
@@ -978,7 +1132,7 @@ class LQ_GNEP_MILP():
                 if is_alpha:
                     x = x / alpha  # x = X/alpha
                 if self.has_params:
-                    if self.solver == 'highs':
+                    if self.solver != 'gurobi':
                         p = x_full[nx:nx+npar].reshape(-1)
                     else:
                         p = np.array(list(self.model.getAttr('X', self.p).values()))
@@ -986,21 +1140,24 @@ class LQ_GNEP_MILP():
                     p = pmin  # fixed p (or None)
 
                 if self.has_ineq_constraints:
-                    if self.solver == 'highs':
-                        delta = x_full[idx_delta(0):idx_delta(ncon)].reshape(-1)
-                    else:
-                        delta = np.array(list(self.model.getAttr('X', self.delta).values()))
-                    # Round delta to {0,1} just in case
-                    delta = 0 + (delta > 0.5)
+                    if self.has_binaries:
+                        if self.solver != 'gurobi':
+                            delta = x_full[idx_delta(0):idx_delta(ncon)].reshape(-1)
+                        else:
+                            delta = np.array(list(self.model.getAttr('X', self.delta).values()))
+                        # Round delta to {0,1} just in case
+                        delta = 0 + (delta > 0.5)
 
                     lam = []
+                    lam_max = np.zeros(ncon)  # largest multiplier of each constraint
                     for j in range(N):
                         lam_j = np.zeros(ncon)
-                        if self.solver == 'highs':
+                        if self.solver != 'gurobi':
                             lam_j[G[:, j]] = x_full[idx_lam(
                                 j, 0):idx_lam(j, dim_lam[j])]
                         else:
                             lam_j[G[:, j]] = np.array(list(self.model.getAttr('X', self.lam[j]).values()))
+                        lam_max = np.maximum(lam_max, lam_j)
                         lam_g = lam_j[:ncon - nbox]  # exclude box constraints
                         # add only multipliers for box constraints involving agent j
                         # Start with finite lower bounds
@@ -1014,11 +1171,16 @@ class LQ_GNEP_MILP():
                             lam_g = lam_g / alpha  # lam = L/alpha
                         lam.append(lam_g.reshape(-1))
 
+                    if not self.has_binaries:
+                        # SOS1 constraints: a constraint is active if it has zero slack
+                        slack = self.b - A @ x + (self.S @ p if self.has_params else 0.)
+                        delta = 0 + (slack <= np.maximum(lam_max, 1.e-6))
+
                 if self.has_eq_constraints:
                     mu = []
                     for j in range(N):
                         mu_j = np.zeros(nconeq)
-                        if self.solver == 'highs':
+                        if self.solver != 'gurobi':
                             mu_j[Geq[:, j]] = x_full[idx_mu(
                                 j, 0):idx_mu(j, dim_mu[j])]
                         else:
@@ -1028,7 +1190,7 @@ class LQ_GNEP_MILP():
                         mu.append(mu_j.reshape(-1))
 
                 if self.has_pwa_objective:
-                    if self.solver == 'highs':
+                    if self.solver != 'gurobi':
                         eps = np.array(x_full[idx_eps(0):idx_eps(self.nJ)]).reshape(-1)
                     else:
                         eps = np.array(list(self.model.getAttr('X', self.eps).values()))
@@ -1039,7 +1201,7 @@ class LQ_GNEP_MILP():
                 if found < max_solutions:
                     # Append no-good constraint to exclude this delta in future iterations
                     # sum_{i: delta_k(i)=1} delta(i) - sum_{i: delta_k(i)=0} delta(i) <= -1 + sum(delta_k(i))
-                    if self.solver == 'highs':
+                    if self.solver != 'gurobi':
                         indices = np.array([idx_delta(k)
                                         for k in range(ncon)], dtype=np.int64)
                         values = np.ones(ncon, dtype=np.double)

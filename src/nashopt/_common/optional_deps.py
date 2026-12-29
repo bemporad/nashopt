@@ -13,6 +13,13 @@ def get_gurobi():
         gp = None
     return gp
 
+def get_pyscipopt():
+    try:
+        import pyscipopt
+    except ImportError:
+        pyscipopt = None
+    return pyscipopt
+
 def get_highspy():
     try:
         import highspy

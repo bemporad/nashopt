@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nashopt"
-version = "1.4.7"
+version = "1.4.8"
 authors = [
   { name="Alberto Bemporad", email="alberto.bemporad@imtlucca.it" }
 ]
@@ -21,6 +21,7 @@ keywords = ["generalized nash equilibrium problems", "game theory"]
 
 [project.optional-dependencies]
 extragrad = ["cyipopt"]
+scip = ["pyscipopt"]
 
 [project.urls]
 "Homepage" = "https://github.com/bemporad/nashopt"

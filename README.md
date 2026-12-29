@@ -364,12 +364,12 @@ As an alternative to the default method described above (`solver="nlp"`), game-d
 
 ```python
 sol = pgnep.solve(J, pmin, pmax, solver="seq_miqp")                       # MIQPs solved by Gurobi
-sol = pgnep.solve(J, pmin, pmax, solver="seq_miqp", miqp_solver="highs")  # HiGHS, slower
+sol = pgnep.solve(J, pmin, pmax, solver="seq_miqp", miqp_solver="scip")   # SCIP
 ```
 
-At each iteration, the gradients of the agents' Lagrangian functions and the shared constraints are linearized at the current $(x,p)$, and $J$ is replaced by a convex quadratic approximation plus a proximal term. The best GNE of the resulting linear-quadratic game is computed by MIQP. As the complementarity conditions are not relaxed, but modeled by binary variables, each iteration can change the combination of active constraints. The method is related to sequential quadratic programming with complementarity constraints <a href="#ref10">[10]</a>, <a href="#ref11">[11]</a>.
+At each iteration, the gradients of the agents' Lagrangian functions and the shared constraints are linearized at the current $(x,p)$, and $J$ is replaced by a convex quadratic approximation plus a proximal term. The best GNE of the resulting linear-quadratic game is computed by MIQP. As the complementarity conditions are not relaxed, but modeled by binary variables or SOS1 constraints, each iteration can change the combination of active constraints. The method is related to sequential quadratic programming with complementarity constraints <a href="#ref10">[10]</a>, <a href="#ref11">[11]</a>.
 
-Each MIQP has one binary variable per inequality constraint, including finite bounds on $x$, so the method is intended for games with a limited number of constraints. The big-M constant `M` (default: `1e4`) must be an upper bound on the multipliers and slacks of the linearized constraints. As HiGHS does not support MIQP, with `miqp_solver="highs"` each MIQP is solved by a sequence of MILPs and convex QPs.
+The combinatorial complexity of each MIQP depends on the number of inequality constraints, including finite bounds on $x$, so the method is intended for games with a limited number of constraints. By default, the MIQP has one binary variable per inequality constraint and the big-M constant `M` (default: `1e4`) must be an upper bound on the multipliers and slacks of the linearized constraints. Set `use_sos1=True` to use SOS1 constraints instead, which do not require `M`.
 
 Both methods converge to local solutions in general, and neither always finds the best one. We recommend solving the problem from different initial guesses `x0`, `p0`, and keeping the best solution found.
 
@@ -390,7 +390,7 @@ $$
 \end{array}
 $$
 
-the equilibrium conditions can be expressed as a mixed-integer linear program (MILP) using a "big-M" approach. `nashopt` support both the open-source solver `HiGHS` and `Gurobi` to solve the MILP. 
+the equilibrium conditions can be expressed as a mixed-integer linear program (MILP) using a "big-M" approach, or by imposing complementary slackness via special ordered sets of type 1 (SOS1), which do not require the constant `M`. `nashopt` supports the open-source solvers `HiGHS` and `SCIP`, and `Gurobi`, to solve the problem. `SCIP` requires the Python interface `PySCIPOpt` (`pip install pyscipopt`).
 
 To solve a single LQ game with $N$ agents, minimizing $\frac{1}{2}x'Q[i]x+c[i]'x$ under the shared
 constraints $Ax\leq b$ and local constraints $lb\leq x\leq ub$, use:
@@ -402,6 +402,14 @@ gnep = GNEP_LQ(sizes, Q, c, lb=lb, ub=ub, A=A, b=b, M=1e4, solver='highs')
 sol = gnep.solve()
 x = sol.x
 ```
+
+By default, the big-M formulation is used. With `Gurobi` and `SCIP`, set `use_sos1=True` to use SOS1 constraints instead, in which case `M` is ignored:
+
+```python
+gnep = GNEP_LQ(sizes, Q, c, lb=lb, ub=ub, A=A, b=b, solver='gurobi', use_sos1=True)
+```
+
+SOS1 constraints avoid the choice of `M`, but the solution time can be much larger on games with many constraints. `HiGHS` does not support them, and an error is raised if `solver='highs'` and `use_sos1=True`.
 
 To get a variational GNE, add the flag `variational=True` when defining the game via `GNEP_LQ`, which forces equal Lagrange multipliers associated with shared constraints for all agents.
 
@@ -443,7 +451,7 @@ $$
     gnep_lq = GNEP_LQ(sizes, ... Q_J=Q_J, c_J=c_J, ...)
 ```
 
-or the sum of both, where in this case the optimal parameters $p$ are determined by MIQP (only Gurobi supported).
+or the sum of both, where in this case the optimal parameters $p$ are determined by MIQP (only Gurobi and SCIP supported).
 
 For the special case of monotone or strongly-monotone variational GNEs and fixed parameter $p$, the problem can be also solved by the following methods:
 
@@ -566,6 +574,8 @@ or
 ```python
 sol = nash_mpc.solve(x0, u1, ref, ..., solver='gurobi')
 ```
+
+or `solver='scip'`. With both, set `use_sos1=True` to use SOS1 constraints instead of the big-M formulation, based on the constant `M`.
 
 Additional hard linear shared constraint of the form
 

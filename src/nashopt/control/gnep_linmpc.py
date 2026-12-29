@@ -418,7 +418,7 @@ class NashLinearMPC():
             self.is_monotone = None
             
 
-    def solve(self, x0, u1, ref, M=1.e4, variational=True, centralized=False, solver=None, bc=None, solver_options=None):
+    def solve(self, x0, u1, ref, M=1.e4, variational=True, centralized=False, solver=None, bc=None, solver_options=None, use_sos1=False):
         """Solve game-theoretic linear MPC problem for a given reference via MILP.
         
         Parameters
@@ -430,18 +430,21 @@ class NashLinearMPC():
         ref : ndarray
             Reference output vector r(t) to track.
         M : float, optional
-            Big-M parameter for MILP formulation.
+            Big-M parameter for MILP formulation. Not used with SOS1 constraints, see use_sos1.
         variational : bool, optional
             If True, compute a variational equilibrium by adding the necessary consensus constraints on the multipliers of the shared output constraints. 
         centralized : bool, optional
             If True, solve a centralized MPC problem via QP using osQP instead of the game-theoretic one.
         solver : str, optional
-            LQ-GNEP solver to use: 'highs', 'gurobi' (MILP) for non-variational or variational games, 
+            LQ-GNEP solver to use: 'highs', 'gurobi', 'scip' (MILP) for non-variational or variational games, 
             or 'prox_admm', 'lemke', 'lemke_dual', 'dr_daqp', 'log_ipm' (only when 'variational=True').
         bc : ndarray, optional
             RHS for additional shared polyhedral constraints possibly imposed at current time step. If None, the value provided during initialization is used, or no such constraints were specified at construction.
         solver_options : dict, optional
             Additional options to pass to the solver.
+        use_sos1 : bool, optional
+            If True, the MILP solver imposes the complementarity conditions by SOS1 constraints instead of the big-M formulation.
+            Default: False. Only supported by 'gurobi' and 'scip'. See GNEP_LQ for details.
             
         Returns
         -------
@@ -485,7 +488,7 @@ class NashLinearMPC():
             # Set up and solve GNEP 
             lb = self.lb_original if variational and solver == 'lemke' else self.lb
             gnep = GNEP_LQ(sizes, self.H, c, F=None, lb=lb, ub=self.ub, pmin=None, pmax=None,
-                           A=self.A_con, b=b, S=None, D_pwa=None, E_pwa=None, h_pwa=None, M=M, variational=variational, solver=solver)
+                           A=self.A_con, b=b, S=None, D_pwa=None, E_pwa=None, h_pwa=None, M=M, variational=variational, solver=solver, use_sos1=use_sos1)
         else:
             # Centralized MPC: total cost = sum of all agents' costs, solve via QP
             H_cen = csc_matrix(sum(self.H[i] for i in range(self.N)))
